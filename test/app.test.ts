@@ -501,6 +501,7 @@ describe('the advertised tool surface', () => {
             annotations: { readOnlyHint: true },
             inputSchema: { properties: { trash: { properties: {
                 app: { enum: ['radarr', 'sonarr'] },
+                include_hidden: { type: 'boolean' },
                 limit: { type: 'integer', minimum: 1, maximum: 500 },
                 offset: { type: 'integer', minimum: 0 }
             } } } },
