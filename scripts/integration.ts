@@ -8,6 +8,7 @@
  * All three were invisible to the unit suite and obvious within seconds here.
  *
  *     ARR_MCP_CONFIG_DIR=./config npm run integration
+ *     npm run integration -- --naming-only   # also reads public TRaSH templates
  *
  * Calls go through `buildApp` (`src/app.ts`) — the same `McpServer` and the
  * same `tools/call` JSON-RPC dispatch a real MCP client hits — driven
@@ -31,6 +32,8 @@
  * script's stricter promise never to print a service URL, so every printed
  * line — pass or fail — is passed through `redactHosts` first.
  */
+import * as z from 'zod/v4';
+import { listInstances } from '../src/config/instances.ts';
 import { loadConfig } from '../src/config/load.ts';
 import { withScriptToken } from './lib/scriptToken.ts';
 import { buildApp } from '../src/app.ts';
@@ -120,6 +123,49 @@ const app = buildApp({
     logs: LogStore.ephemeral()
 });
 const hosts = hostsOf(config);
+
+// Keep outbound GitHub requests opt-in. The usual run() prints the tool's
+// response, which for this action can contain private naming templates.
+if (process.argv.includes('--naming-only')) {
+    const instances = listInstances(config).filter(i => i.type === 'radarr' || i.type === 'sonarr');
+    if (instances.length === 0) {
+        console.error('The naming check needs a configured Radarr or Sonarr instance.');
+        process.exit(1);
+    }
+    let failed = false;
+    for (const { id, type } of instances) {
+        const label = `get_instance_options compare_naming (${type})`;
+        const field = z.enum(type === 'radarr'
+            ? ['movieFolderFormat', 'standardMovieFormat']
+            : ['seriesFolderFormat', 'seasonFolderFormat', 'standardEpisodeFormat', 'dailyEpisodeFormat', 'animeEpisodeFormat']);
+        try {
+            const result = await rpcCallTool(app, scriptToken, 'get_instance_options', {
+                instance: id, trash: { app: type, action: 'compare_naming' }
+            });
+            const comparison = z.object({
+                app: z.literal(type),
+                action: z.literal('compare_naming'),
+                degraded: z.tuple([]),
+                items: z.tuple([z.object({
+                    instance: z.literal(id),
+                    media_server: z.literal('standard'),
+                    recommended: z.record(field, z.string().min(1)),
+                    differences: z.array(z.object({ field, current: z.string(), recommended: z.string().min(1) }))
+                })])
+            });
+            if (result.isError || !comparison.safeParse(result.structuredContent).success) {
+                console.error(`FAIL ${label}: missing or invalid naming comparison`);
+                failed = true;
+                continue;
+            }
+            console.log(`PASS ${label}`);
+        } catch {
+            console.error(`FAIL ${label}: tool call failed`);
+            failed = true;
+        }
+    }
+    process.exit(failed ? 1 : 0);
+}
 
 /**
  * Tools the dynamic section below drives rather than the static CASES table,
