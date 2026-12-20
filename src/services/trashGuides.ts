@@ -79,6 +79,8 @@ function parse<T>(schema: z.ZodType<T>, data: unknown): T {
 export class TrashGuides {
     readonly #fetch: typeof fetch;
     readonly #cache: TtlCache;
+    readonly #latest = new Map<string, number>();
+    #generation = 0;
 
     constructor(fetchImpl: typeof fetch = fetch, clock: Clock = Date.now) {
         this.#fetch = fetchImpl;
@@ -122,6 +124,8 @@ export class TrashGuides {
     #collection<T extends { trash_id: string }>(app: GuideApp, folder: 'quality-profiles' | 'cf' | 'quality-size', schema: z.ZodType<T>) {
         const path = `${app}/${folder}`;
         return this.#cache.get(path, ttl, async () => {
+            const generation = ++this.#generation;
+            this.#latest.set(path, generation);
             const stop = new AbortController();
             const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(45_000)]);
             try {
@@ -131,7 +135,7 @@ export class TrashGuides {
                     return { slug: name.slice(0, -5), data: parse(schema, data) };
                 });
                 if (new Set(rows.map(r => r.data.trash_id)).size !== rows.length) invalid();
-                return rows;
+                return { rows, path, generation, finished: ++this.#generation };
             } finally {
                 stop.abort();
             }
@@ -143,7 +147,7 @@ export class TrashGuides {
         if (filter !== undefined && filter !== 'other' && !Object.hasOwn(categories, filter)) {
             throw new Error(`Choose a category from ${Object.keys(categories).join(', ')}, other.`);
         }
-        const rows = await this.#collection(app, 'cf', format);
+        const { rows } = await this.#collection(app, 'cf', format);
         return rows.flatMap(({ data }) => {
             const matches = Object.entries(categories).filter(([, pattern]) => pattern.test(data.name)).map(([key]) => key);
             if (matches.length === 0) matches.push('other');
@@ -156,7 +160,7 @@ export class TrashGuides {
     }
 
     async sizes(app: GuideApp, type?: string) {
-        const rows = await this.#collection(app, 'quality-size', size);
+        const { rows } = await this.#collection(app, 'quality-size', size);
         const found = rows.filter(({ data }) => type === undefined || data.type === type.toLowerCase());
         if (!found.length) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown size type. Omit type to list them.');
         const unlimitedMax = app === 'sonarr' ? 1000 : 2000;
@@ -171,7 +175,7 @@ export class TrashGuides {
     }
 
     async profiles(app: GuideApp, query = '') {
-        const rows = await this.#collection(app, 'quality-profiles', profile);
+        const { rows } = await this.#collection(app, 'quality-profiles', profile);
         const search = query.trim().toLowerCase();
         return rows.filter(({ slug, data }) =>
             data.visible !== 'private' && [slug, data.name, data.trash_description, data.trash_id]
@@ -179,17 +183,35 @@ export class TrashGuides {
         ).map(({ data }) => summary(data));
     }
 
-    async profile(app: GuideApp, key: string, local?: LocalProfile) {
+    async #profileCatalogs(app: GuideApp, wanted: string) {
         const profiles = await this.#collection(app, 'quality-profiles', profile);
-        const wanted = key.trim().toLowerCase();
-        const p = profiles.find(row => row.data.trash_id === wanted)?.data ??
-            profiles.find(row => row.slug === wanted || row.data.name.toLowerCase() === wanted)?.data;
+        const p = profiles.rows.find(row => row.data.trash_id === wanted)?.data ??
+            profiles.rows.find(row => row.slug === wanted || row.data.name.toLowerCase() === wanted)?.data;
         if (!p) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown profile. Use the id from profiles.');
         const formats = await this.#collection(app, 'cf', format);
-        const byId = new Map(formats.map(({ data }) => [data.trash_id, data]));
+        const byId = new Map(formats.rows.map(({ data }) => [data.trash_id, data]));
+        // Overlapping reads can observe either revision, regardless of which started first.
+        const refresh = [];
+        if (profiles.generation < formats.finished) refresh.push(profiles);
+        if (formats.generation < profiles.finished) refresh.push(formats);
+        return { p, byId, refresh };
+    }
+
+    async profile(app: GuideApp, key: string, local?: LocalProfile) {
+        const wanted = key.trim().toLowerCase();
+        let catalogs = await this.#profileCatalogs(app, wanted);
+        if (Object.values(catalogs.p.formatItems).some(id => !catalogs.byId.has(id))) {
+            // A concurrent lookup may already have started replacing either catalog.
+            for (const { path, generation } of catalogs.refresh) {
+                if (this.#latest.get(path) === generation) this.#cache.invalidate(path);
+            }
+            catalogs = await this.#profileCatalogs(app, wanted);
+        }
+        const { p, byId } = catalogs;
         const set = p.trash_score_set ?? 'default';
         const scored = Object.entries(p.formatItems).map(([name, id]) => {
-            const cf = byId.get(id) ?? invalid();
+            const cf = byId.get(id);
+            if (!cf) throw new ServiceError('UpstreamError', 'TRaSH Guides', 'The guide profile references a missing custom format.');
             const scores = cf.trash_scores;
             const score = scores && Object.hasOwn(scores, set) ? scores[set] : scores?.default;
             return { id, name, score: score ?? null };
