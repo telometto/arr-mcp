@@ -7,7 +7,7 @@ off until you turn them on; see [writes](writes.md).
 | --- | --- |
 | `diagnose_media` | Why is this not playable? |
 | `get_stack_health` | Is anything broken, out of disk, or not scanning? |
-| `get_instance_options` | Which quality profiles, root folders and tags can I pick for Radarr, Sonarr, Whisparr and Lidarr? |
+| `get_instance_options` | Which local profiles, folders and tags can I use? What do the [TRaSH Guides](#trash-guides-with-get_instance_options) recommend? |
 | `search_media` | What do I have, what exists, what can I get? `source: "discover"` tells me about a title without adding it; artists too, with Lidarr, and books, with Shelfmark. Books in Grimmory too, from the library |
 | `get_media_details` | Everything about one item; on Lidarr, one artist and the albums under it; on Grimmory, one book and its files |
 | `get_metadata_issues` | Which films and series have metadata that does not describe their files; which Grimmory books have a low match score or no identifier |
@@ -59,7 +59,7 @@ A write is listed only when one of these is configured, and a read too with `too
 | --- | --- |
 | `diagnose_media` | any stack |
 | `get_stack_health` | any stack |
-| `get_instance_options` | Radarr, Sonarr, Whisparr, Lidarr |
+| `get_instance_options` | any stack |
 | `get_indexers` | Prowlarr |
 | `get_subtitles` | Bazarr |
 | `get_queue` | any stack |
@@ -257,9 +257,9 @@ tests:
 
 | Stack | Tools listed | `tools/list` | Roughly |
 | --- | --- | --- | --- |
-| Nothing configured yet | 44 | 114,198 bytes | 28,500 tokens |
-| Radarr, Sonarr, SABnzbd, Jellyfin | 36 | 83,154 bytes | 20,800 tokens |
-| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 42 | 103,240 bytes | 25,800 tokens |
+| Nothing configured yet | 44 | 115,685 bytes | 28,900 tokens |
+| Radarr, Sonarr, SABnzbd, Jellyfin | 36 | 84,184 bytes | 21,000 tokens |
+| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 42 | 104,438 bytes | 26,100 tokens |
 
 Four limits hold it there, each one asserted in `test/app.test.ts`:
 
@@ -1223,6 +1223,64 @@ are replaced with `(removed)` in every service's lines. SABnzbd's warnings are
 in `failures` rather than here. Jellyfin's and Emby's real logs are plain-text
 files, and Dispatcharr and Profilarr have no log to read, so none of the four
 appears here.
+
+## TRaSH Guides with `get_instance_options`
+
+Pass `trash` to read [TRaSH Guides](https://trash-guides.info/) over stdio or
+HTTP. Set `trash.app` to `radarr` or `sonarr` even on a stack with neither
+configured. Omit `trash` for the [local options](#profiles-root-folders-and-tags-get_instance_options)
+used by `add_media` and `update_media`.
+
+| [mcp-arr](https://github.com/aplaceforallmystuff/mcp-arr) operation | `trash.action` | Other fields inside `trash` |
+| --- | --- | --- |
+| `trash_list_profiles` | `profiles` | Optional `query` searches names, descriptions, filenames and ids |
+| `trash_get_profile` | `profile` | `profile` takes a returned guide id, exact name or filename without `.json` |
+| `trash_list_custom_formats` | `formats` | Optional `category` and `offset` |
+| `trash_get_naming` | `naming` | Optional `media_server` |
+| `trash_get_quality_sizes` | `sizes` | Optional `type` |
+| `trash_compare_profile` | `compare_profile` | `profile` and the local numeric `profile_id` |
+| `trash_compare_naming` | `compare_naming` | Optional `media_server` |
+
+For example, search for movie profiles with
+`{"trash":{"app":"radarr","action":"profiles","query":"remux"}}`.
+Copy an `items[].id` into `trash.profile` to open that result. Search skips
+profiles the guides mark private. Profile details include the quality groups,
+cutoff, upgrade settings and base custom formats. The profile's score set
+takes precedence over each format's default. A missing score is `null`.
+Zero is an explicit score.
+
+- `formats` returns up to 50 rows. Increase `offset` by 50 while `truncated`
+  is true. Categories are inferred from names and can overlap. Choose
+  `hdr`, `audio`, `resolution`, `source`, `streaming`, `anime`, `unwanted`,
+  `release`, `language` or `other`.
+- `sizes` reports MB/min. Both apps offer `anime`. Radarr also offers `movie`,
+  `sqp-streaming` and `sqp-uhd`, and Sonarr offers `series`. Omit `type` for all.
+- `media_server` defaults to `standard`. Choose `plex`, `emby` or `jellyfin`
+  for server-specific templates. These use IMDb ids except for Jellyfin
+  series folders, which use TVDB. Sonarr includes season folders and
+  standard, daily and anime episode formats.
+
+Only comparisons read a configured instance. With several, pass `instance`
+outside `trash`, as in
+`{"instance":"4k","trash":{"app":"sonarr","action":"compare_naming","media_server":"plex"}}`.
+Each difference shows the current and recommended values. Profile checks
+compare enabled qualities and group membership, cutoff, upgrade settings,
+language where supplied and format scores. They match local formats by
+name. Extra nonzero scores are for review since optional groups may account
+for them. `unscored` lists formats without a published score. Quality order
+and the rules inside a format are outside this comparison.
+
+Nothing is applied. If Profilarr manages the profile, review changes there.
+Use `get_profile_issues` for local score checks and Profilarr drift.
+
+The first request can take longer while arr-mcp reads the public GitHub
+catalog. Profile details and comparisons need the custom format catalog
+for scores. Successful reads are shared in memory for an hour. A failed
+download returns an error so a partial list cannot pass for a full one.
+
+**Unverified live** (Radarr): Comparing a profile or naming settings with the guides.
+
+**Unverified live** (Sonarr): Comparing a profile or naming settings with the guides.
 
 ## `get_library`
 
