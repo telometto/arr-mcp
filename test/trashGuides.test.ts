@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { setImmediate as tick } from 'node:timers/promises';
 import { RadarrAdapter } from '../src/services/radarr.ts';
 import { SonarrAdapter } from '../src/services/sonarr.ts';
 import type { components as Radarr } from '../src/services/generated/radarr.ts';
@@ -234,6 +235,85 @@ function gate() {
 }
 
 describe('guide request isolation', () => {
+    it('keeps the first server error when the single retry also fails', async () => {
+        const serve = catalog();
+        let requests = 0;
+        const guides = new TrashGuides(async input => {
+            const path = new URL(String(input)).pathname;
+            if (path.endsWith('/cf')) return jsonResponse(files('hdr'));
+            if (path.endsWith('/hdr.json')) return new Response(null, { status: ++requests === 1 ? 503 : 502 });
+            return serve(input);
+        });
+        await expect(guides.profile('radarr', 'hd')).rejects.toMatchObject({ kind: 'UpstreamError', status: 503 });
+        expect(requests).toBe(2);
+    });
+
+    it.each(['profile', 'compare_profile'])('bounds failed format downloads across a %s lookup', async action => {
+        const record = JSON.parse(readFileSync(new URL('./fixtures/radarr/qualityprofile-detail.json', import.meta.url), 'utf8')) as { id: number };
+        const local = vi.fn<typeof fetch>(async () => jsonResponse(record));
+        const serve = catalog();
+        let requests = 0;
+        const call = client(async input => {
+            const path = new URL(String(input)).pathname;
+            if (path.endsWith('/cf')) return jsonResponse(files('hdr', ...Array.from({ length: 499 }, (_, i) => String(i))));
+            if (path.includes('/cf/')) return new Response(null, { status: ++requests === 1 ? 503 : 502 });
+            return serve(input);
+        }, [new RadarrAdapter(config, local)]);
+        const comparison = action === 'compare_profile';
+        const query = { app: 'radarr', action, profile: 'hd', ...comparison && { profile_id: record.id } };
+        await expect(call(query)).rejects.toThrow(/upstream error.*HTTP 503/);
+        expect(requests).toBeLessThanOrEqual(11); // Six failures plus up to five already in flight.
+        expect(local).toHaveBeenCalledTimes(comparison ? 1 : 0);
+        for (const [, init] of local.mock.calls) expect(init?.method).toBe('GET');
+    });
+
+    it('finds a renamed format after an isolated server error on its old filename', async () => {
+        const serve = catalog();
+        const call = client(async input => {
+            const path = new URL(String(input)).pathname;
+            if (path.endsWith('/cf')) return jsonResponse(files('hdr', 'renamed'));
+            if (path.endsWith('/hdr.json')) return new Response(null, { status: 503 });
+            if (path.endsWith('/renamed.json')) return serve(raw + '/radarr/cf/hdr.json');
+            return serve(input);
+        });
+        const result = await call({ app: 'radarr', action: 'profile', profile: 'hd' });
+        expect(result.items[0]).toMatchObject({ customFormats: [{ score: 20 }] });
+    });
+
+    it.each([
+        ['Forbidden', 'UpstreamError'], ['Secondary rate limit', 'RateLimited']
+    ])('stops starting files before the HTTP 403 body arrives (%s)', async (message, kind) => {
+        const reading = gate();
+        const body = gate();
+        let requests = 0;
+        const guides = new TrashGuides(async input => {
+            if (new URL(String(input)).pathname.endsWith('/cf')) {
+                return jsonResponse(files(...Array.from({ length: 30 }, (_, i) => String(i))));
+            }
+            const index = requests++;
+            if (!index) return new Response(new ReadableStream({
+                async pull(controller) {
+                    reading.release();
+                    await body.wait;
+                    controller.enqueue(new TextEncoder().encode(JSON.stringify({ message })));
+                    controller.close();
+                }
+            }), { status: 403 });
+            await tick();
+            return jsonResponse({ trash_id: String(index).padStart(32, '0'), name: 'Format ' + index });
+        });
+        const pending = guides.formats('radarr').catch((err: unknown) => err);
+        await reading.wait;
+        await tick();
+        await tick();
+        const beforeRelease = requests;
+        body.release();
+        const error = await pending;
+        expect(error).toMatchObject({ kind, status: 403, message: expect.not.stringContaining(message) });
+        expect(beforeRelease).toBe(6);
+        expect(requests).toBe(6);
+    });
+
     it('shares one refresh of both catalogs when a profile read spans an older format read', async () => {
         const serve = catalog();
         const started = gate();
@@ -334,14 +414,86 @@ describe('guide request isolation', () => {
         }
     });
 
+    it.each([404, 503])('refreshes a stale profile despite HTTP %i for an unrelated format', async status => {
+        const record = JSON.parse(readFileSync(new URL('./fixtures/radarr/qualityprofile-detail.json', import.meta.url), 'utf8')) as { id: number };
+        const local = vi.fn<typeof fetch>(async () => jsonResponse(record));
+        let serve = catalog('c'.repeat(32));
+        const guide = vi.fn<typeof fetch>(async input =>
+            String(input).endsWith('/audio.json') ? new Response(null, { status }) : serve(input));
+        const call = client(guide, [new RadarrAdapter(config, local)], () => 0);
+        const app = 'radarr';
+        await call({ app, action: 'profiles' });
+        serve = catalog();
+        guide.mockClear();
+
+        const query = { app, profile: 'hd' };
+        const [detail, comparison] = await Promise.all([
+            call({ ...query, action: 'profile' }),
+            call({ ...query, action: 'compare_profile', profile_id: record.id })
+        ]);
+        expect(detail.items[0]).toMatchObject({ customFormats: [{ score: 20 }] });
+        expect(comparison.items[0]?.differences).toContainEqual(expect.objectContaining({ field: 'format', recommended: 20 }));
+        expect(local).toHaveBeenCalledTimes(1);
+        expect(await call({ ...query, action: 'profile' })).toEqual(detail);
+        expect(guide.mock.calls.filter(([url]) => String(url).endsWith('/hd.json'))).toHaveLength(1);
+    });
+
+    it('reports a listed format that disappeared as an upstream failure and retries the download', async () => {
+        const guide = catalog();
+        let missing = true;
+        const call = client(async input => {
+            if (missing && String(input) === raw + '/radarr/cf/hdr.json') return new Response(null, { status: 404 });
+            return guide(input);
+        });
+        const query = { app: 'radarr', action: 'profile', profile: 'film-4k' };
+        await expect(call(query)).rejects.toThrow(/upstream error.*HTTP 404/);
+        missing = false;
+        expect((await call(query)).items[0]).toMatchObject({ customFormats: [{ score: 0 }] });
+    });
+
+    it('can score a profile without an unrelated format but never lists or caches a partial catalog', async () => {
+        const guide = catalog();
+        let missing = true;
+        const call = client(async input => {
+            if (missing && String(input) === raw + '/radarr/cf/audio.json') return new Response(null, { status: 404 });
+            return guide(input);
+        });
+        const profile = await call({ app: 'radarr', action: 'profile', profile: 'film-4k' });
+        expect(profile.items[0]).toMatchObject({ customFormats: [{ score: 0 }] });
+        const list = { app: 'radarr', action: 'formats' };
+        await expect(call(list)).rejects.toThrow(/upstream error.*HTTP 404/);
+        missing = false;
+        expect((await call(list)).items).toHaveLength(2);
+    });
+
+    it('reports an unknown profile only after reading the profile catalog', async () => {
+        const call = client(catalog());
+        await expect(call({ app: 'radarr', action: 'profile', profile: 'missing' }))
+            .rejects.toThrow(/not found.*Unknown profile/);
+    });
+
     it.each([
-        [404, /not found/i], [403, /rate limited/i], [429, /rate limited/i], [503, /upstream error/i]
+        [404, /upstream error/i], [403, /upstream error/i], [429, /rate limited/i], [503, /upstream error/i]
     ] as const)('reports HTTP %i and retries on the next call', async (status, message) => {
         const guide = catalog().mockResolvedValueOnce(jsonResponse({ message: 'never echo' }, status));
         const call = client(guide);
         const query = { app: 'sonarr', action: 'profiles' };
         await expect(call(query)).rejects.toThrow(message);
         expect((await call(query)).items).toHaveLength(2);
+    });
+
+    it.each([
+        { 'X-RateLimit-Remaining': '0' },
+        { 'Retry-After': '60' }
+    ])('recognizes a GitHub rate limit on HTTP 403 with %o', async headers => {
+        const call = client(async () => new Response(null, { status: 403, headers }));
+        await expect(call({ app: 'sonarr', action: 'profiles' })).rejects.toThrow(/rate limited.*HTTP 403/);
+    });
+
+    it('recognizes a secondary limit without headers and keeps the GitHub message private', async () => {
+        const call = client(async () => jsonResponse({ message: 'You have exceeded a secondary rate limit. Never echo.' }, 403));
+        await expect(call({ app: 'radarr', action: 'profiles' }))
+            .rejects.toThrow(/^TRaSH Guides rate limited: GitHub returned HTTP 403\.$/);
     });
 
     it('rejects unsafe filenames and corrupt files instead of reporting an empty catalog', async () => {
