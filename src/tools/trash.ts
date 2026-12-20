@@ -4,9 +4,11 @@ import { hasNaming, hasProfileRead, type ServiceAdapter } from '../services/type
 import { resolveInstance } from './resolveInstance.ts';
 import { MediaServer, type TrashGuides } from '../services/trashGuides.ts';
 
+const Action = z.enum(['profiles', 'profile', 'naming', 'formats', 'sizes', 'compare_naming', 'compare_profile']);
+
 export const TrashInput = z.strictObject({
     app: z.enum(['radarr', 'sonarr']),
-    action: z.enum(['profiles', 'profile', 'naming', 'formats', 'sizes', 'compare_naming', 'compare_profile']),
+    action: Action,
     query: z.string().optional(),
     include_hidden: z.boolean().optional(),
     profile: z.string().min(1).optional(),
@@ -17,18 +19,31 @@ export const TrashInput = z.strictObject({
     limit: LimitSchema.removeDefault().optional(),
     offset: OffsetSchema.removeDefault().optional(),
     media_server: MediaServer.optional()
+}, {
+    error: issue => {
+        if (issue.code !== 'unrecognized_keys') return;
+        const action = Action.safeParse(issue.input?.action);
+        if (action.success) return `Unknown argument(s): ${issue.keys.join(', ')}. ${usage(action.data)}`;
+    }
 });
 
 type Request = z.infer<typeof TrashInput>;
-const filters: Record<Request['action'], (keyof Request)[]> = {
-    profiles: ['query', 'include_hidden', 'limit', 'offset'],
-    formats: ['category', 'limit', 'offset'],
-    sizes: ['type', 'limit', 'offset'],
-    profile: ['profile'],
-    naming: ['media_server'],
-    compare_naming: ['media_server'],
-    compare_profile: ['profile', 'profile_id']
+type Fields = { required?: (keyof Request)[]; optional?: (keyof Request)[] };
+const fields: Record<Request['action'], Fields> = {
+    profiles: { optional: ['query', 'include_hidden', 'limit', 'offset'] },
+    formats: { optional: ['category', 'limit', 'offset'] },
+    sizes: { optional: ['type', 'limit', 'offset'] },
+    profile: { required: ['profile'] },
+    naming: { optional: ['media_server'] },
+    compare_naming: { optional: ['media_server'] },
+    compare_profile: { required: ['profile', 'profile_id'] }
 };
+
+function usage(action: z.infer<typeof Action>): string {
+    const { required = [], optional } = fields[action];
+    const keys = ['app', 'action', ...required].join(', ');
+    return `Required in trash for ${action}: ${keys}.` + (optional ? ` Optional: ${optional.join(', ')}.` : '');
+}
 
 const differenceCount = (n: number) => n === 0 ? 'No differences.' : `${n} difference${n === 1 ? '' : 's'}.`;
 
@@ -86,13 +101,12 @@ export async function readGuide(
     instance?: string
 ) {
     const { app, action, media_server = 'standard' } = input;
-    for (const key of Object.keys(input)) {
-        if (key !== 'app' && key !== 'action' && !filters[action].some(f => f === key)) {
-            throw new Error(`The ${action} action does not take ${key}.`);
-        }
-    }
+    const { required = [], optional = [] } = fields[action];
+    const allowed = new Set(['app', 'action', ...required, ...optional]);
+    const extra = Object.keys(input).filter(key => !allowed.has(key));
+    if (extra.length) throw new Error(`The ${action} action does not take ${extra.join(', ')}. ${usage(action)}`);
     if (instance !== undefined && !action.startsWith('compare_')) {
-        throw new Error('Only comparisons take an instance.');
+        throw new Error(`Only comparisons take an instance. ${usage(action)}`);
     }
     const selected = () => {
         const full = adapters.find(a => a.type === app && a.id.toLowerCase() === instance?.toLowerCase());
@@ -123,7 +137,9 @@ export async function readGuide(
         case 'profiles':
             return page(await guides.profiles(app, input.query, input.include_hidden), p => `${p.name} (${p.id})`);
         case 'compare_profile': {
-            if (!input.profile || !input.profile_id) throw new Error('Pass the guide profile and the local profile_id.');
+            if (!input.profile || !input.profile_id) {
+                throw new Error(`Pass the guide profile and the local profile_id. ${usage(action)}`);
+            }
             const adapter = selected();
             if (!hasProfileRead(adapter)) throw new Error('This instance cannot read quality profiles.');
             const record = await adapter.readQualityProfile(input.profile_id);
@@ -131,7 +147,7 @@ export async function readGuide(
             return reply({ items: [item] }, profileText(item));
         }
         case 'profile': {
-            if (!input.profile) throw new Error('Pass profile with the id from profiles.');
+            if (!input.profile) throw new Error(`Pass profile with the id from profiles. ${usage(action)}`);
             const item = await guides.profile(app, input.profile);
             return reply({ items: [item] }, profileText(item));
         }
