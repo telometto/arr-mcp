@@ -1601,3 +1601,23 @@ describe('specDeclaresField', () => {
         expect(specDeclaresField(spec, { properties: { version: { type: 'string' } } }, 'version.major')).toBe(false);
     });
 });
+
+// Naming has no recorded responses yet. Keep both comparison reads tied to
+// the vendored paths and field names until a live capture can check them too.
+describe.each(['radarr', 'sonarr'])('%s guide comparison reads', service => {
+    const spec = read(`specs/${service}.json`);
+    const naming = service === 'radarr'
+        ? ['movieFolderFormat', 'standardMovieFormat']
+        : ['seriesFolderFormat', 'seasonFolderFormat', 'standardEpisodeFormat', 'dailyEpisodeFormat', 'animeEpisodeFormat'];
+    const profile = [
+        'id', 'name', 'cutoff', 'upgradeAllowed', 'minFormatScore', 'cutoffFormatScore', 'minUpgradeFormatScore',
+        'items.allowed', 'items.id', 'items.name', 'items.quality.name', 'items.quality.id', 'items.items',
+        'formatItems.name', 'formatItems.score', ...(service === 'radarr' ? ['language.name'] : [])
+    ];
+    for (const [path, fields] of [['/api/v3/config/naming', naming], ['/api/v3/qualityprofile/{id}', profile]] as const) {
+        it(`declares the fields read from GET ${path}`, () => {
+            const schema = resolveResponseSchema(spec, path, 'get');
+            expect(fields.filter(field => !specDeclaresField(spec, schema, field))).toEqual([]);
+        });
+    }
+});
