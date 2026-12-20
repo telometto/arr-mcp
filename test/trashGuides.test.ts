@@ -80,6 +80,30 @@ describe('get_instance_options with TRaSH Guides', () => {
             expect.objectContaining({ redirect: 'error', credentials: 'omit' }));
     });
 
+    it.each(['radarr', 'sonarr'])('includes hidden %s profiles only on request and opens them by id', async app => {
+        const guide = catalog();
+        const hd = { ...guide.hd, name: 'French HD', visible: 'private' };
+        const call = client(async input => {
+            const path = new URL(String(input)).pathname;
+            if (path.endsWith('/quality-profiles')) return profileListing({ hd, 'film-4k': guide.uhd });
+            if (path.endsWith('/hd.json')) return jsonResponse(hd);
+            return guide(input);
+        });
+        const list = { app, action: 'profiles' };
+        const search = { ...list, query: 'French' };
+        expect(await call(list)).toMatchObject({ total: 1, items: [{ id: '2'.repeat(32) }] });
+        expect(await call(search)).toMatchObject({ total: 0, items: [] });
+
+        const found = await call({ ...search, include_hidden: true });
+        expect(found).toMatchObject({ total: 1, items: [{ id: '1'.repeat(32) }] });
+        expect(await call({ ...list, include_hidden: true, limit: 1 })).toMatchObject({
+            total: 2, returned: 1, items: found.items
+        });
+        const detail = await call({ app, action: 'profile', profile: found.items[0]!.id });
+        expect(detail.items[0]).toMatchObject({ name: expect.stringContaining('>>French HD<</>>') });
+        expect(await call({ ...search, include_hidden: false })).toMatchObject({ total: 0, items: [] });
+    });
+
     it.each(['radarr', 'sonarr'])('trash_list_profiles search opens the right %s trash_get_profile with score overrides', async app => {
         const call = client(catalog());
         const listed = await call({ app, action: 'profiles', query: 'High' });
@@ -2326,6 +2350,7 @@ describe('guide request isolation', () => {
         await expect(call({ app, action: 'compare_profile', profile_id: 1, profile: 'hd' })).rejects.toThrow(/not configured/);
         await expect(call({ app, action: 'compare_naming' })).rejects.toThrow(/not configured/);
         await expect(call({ app, action: 'profiles', category: 'audio' })).rejects.toThrow(/category/);
+        await expect(call({ app, action: 'profile', profile: 'hd', include_hidden: true })).rejects.toThrow(/include_hidden/);
         await expect(call({ app, action: 'profile', profile: 'hd', limit: 1 })).rejects.toThrow(/limit/);
         await expect(call({ app, action: 'naming', offset: 0 })).rejects.toThrow(/offset/);
         await expect(call({ app, action: 'formats', limit: 0 })).rejects.toThrow(/limit/);
