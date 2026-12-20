@@ -1015,10 +1015,16 @@ page and make the change again.
 | --- | --- | --- |
 | `ARR_MCP_CONFIG_DIR` | `/config` | The folder holding `config.yaml`, and the logs, audit trail, sessions and event log kept beside it |
 | `ARR_MCP_PORT` | `6060` | The HTTP port for `/mcp`, the config UI and webhooks. arr-mcp listens on it on every interface, IPv6 and IPv4, or IPv4 only where IPv6 is switched off |
+| `ARR_MCP_TRASH_GUIDES` | `true` | Set to `false` to block [public guide requests](security.md#public-trash-guides-requests) over HTTP and stdio. Local instance options still work. |
 | `LOG_LEVEL` | `info` | Log verbosity: `trace`, `debug`, `info`, `warn`, `error`, `fatal` or `silent` |
 
 In the container, publish a different host port (`-p 8080:6060`) rather than
 changing `ARR_MCP_PORT`.
+
+To disable TRaSH Guides, set `ARR_MCP_TRASH_GUIDES=false` in the server's
+environment and restart it. For stdio, set it in the environment your client
+passes to arr-mcp. Leaving it unset enables guides. If set, only `true`
+enables them, ignoring case and surrounding spaces.
 
 ## When config.yaml will not load
 
