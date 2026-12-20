@@ -6,7 +6,9 @@ import { logger } from '../core/logger.ts';
 import { humanBytes } from '../core/disks.ts';
 import { READ_ONLY, listText, toolInput } from '../core/shape.ts';
 import { hasMediaAdd, type ServiceAdapter } from '../services/types.ts';
+import { TrashGuides } from '../services/trashGuides.ts';
 import { INSTANCE_PARAM_DESCRIPTION } from './resolveInstance.ts';
+import { readGuide, TrashInput } from './trash.ts';
 
 /**
  * The values `add_media` and `update_media` refuse to guess at. Paths and tag
@@ -98,6 +100,7 @@ export async function buildInstanceOptions(
 }
 
 const GetInstanceOptionsInput = toolInput({
+    trash: TrashInput.optional(),
     service: serviceOf(['radarr', 'sonarr', 'whisparr', 'lidarr']).optional(),
     instance: z.string().optional().describe(INSTANCE_PARAM_DESCRIPTION)
 });
@@ -118,18 +121,22 @@ const folderText = (f: InstanceOptions['rootFolders'][number]): string => {
 const optionsLine = (o: InstanceOptions): string =>
     `${o.instance} (profiles: ${o.qualityProfiles.map(p => `${p.name} (${p.id})`).join(', ') || 'none'}; root folders: ${o.rootFolders.map(folderText).join(', ') || 'none'}; tags: ${o.tags.join(', ') || 'none'})`;
 
-export function registerGetInstanceOptions(server: McpServer, adapters: readonly ServiceAdapter[]): void {
+export function registerGetInstanceOptions(server: McpServer, adapters: readonly ServiceAdapter[], guides = new TrashGuides()): void {
     server.registerTool(
         'get_instance_options',
         {
             title: 'Instance options',
             annotations: READ_ONLY,
             description:
-                'Quality profiles, root folders and tags of each {{and: radarr=Radarr; sonarr=Sonarr; whisparr=Whisparr; lidarr=Lidarr}} instance: the values add_media and update_media need, so read them here, never guess. For health use get_stack_health. One row per instance: profiles with ids, root folders with free space and `unmappedFolders`, tags. An instance whose read fails is in `degraded`; an unknown `instance` is refused with the valid ones.',
+                'List local quality profile ids, root folders and tags for add_media and update_media. Or pass `trash` for TRaSH Guides from GitHub. Only comparisons need a configured instance. Field reference: arr://docs/get_instance_options.',
             inputSchema: GetInstanceOptionsInput,
             outputSchema: GetInstanceOptionsOutput
         },
-        async ({ service, instance }) => {
+        async ({ service, instance, trash }) => {
+            if (trash) {
+                if (service && service !== trash.app) throw new Error('service and trash.app must agree.');
+                return readGuide(guides, trash, adapters, instance);
+            }
             const degraded: string[] = [];
             const items = await buildInstanceOptions(adapters, { service, instance }, id => {
                 if (!degraded.includes(id)) degraded.push(id);
