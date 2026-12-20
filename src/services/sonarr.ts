@@ -1,3 +1,4 @@
+import type { components } from './generated/sonarr.ts';
 import { aliasesOf } from '../core/titleMatch.ts';
 import { logger } from '../core/logger.ts';
 import type { ConfigByService } from '../config/schema.ts';
@@ -22,7 +23,7 @@ import {
     SONARR_ADD,
     tagLabels
 } from './arrAdd.ts';
-import { readArrProfileDiagnostics, readArrQualityProfile, updateArrQualityProfile } from './arrProfiles.ts';
+import { namingFormats, readArrProfileDiagnostics, readArrQualityProfile, updateArrQualityProfile } from './arrProfiles.ts';
 import { readArrHistory } from './arrHistory.ts';
 import { arrGrabRecorded, traceArrDownload } from './arrDownloadTrace.ts';
 import { postArrCommand, readArrCommands, refreshArrItem, renameArrItem } from './arrCommands.ts';
@@ -90,6 +91,8 @@ import {
     type ArrQualityProfileRecord,
     type ProfileDiagnosticsCapable,
     type ProfileDiagnosticsData,
+    type NamingCapable,
+    type NamingFormats,
     type ProfileFixCapable,
     type QualityProfile,
     type QueueRemoveCapable,
@@ -200,6 +203,7 @@ export class SonarrAdapter
         ReleaseSearchCapable,
         ProfileDiagnosticsCapable,
         ProfileFixCapable,
+        NamingCapable,
         SeedCriteriaCapable
 {
     protected readonly scanTask = LIBRARY_SCAN_TASK;
@@ -301,6 +305,17 @@ export class SonarrAdapter
 
     async readProfileDiagnostics(): Promise<ProfileDiagnosticsData> {
         return readArrProfileDiagnostics(this.http);
+    }
+
+    async readNaming(): Promise<NamingFormats> {
+        const data = await this.http.get<components['schemas']['NamingConfigResource']>(`${this.http.apiRoot}/config/naming`);
+        return namingFormats(this.id, {
+            seriesFolderFormat: data?.seriesFolderFormat,
+            seasonFolderFormat: data?.seasonFolderFormat,
+            standardEpisodeFormat: data?.standardEpisodeFormat,
+            dailyEpisodeFormat: data?.dailyEpisodeFormat,
+            animeEpisodeFormat: data?.animeEpisodeFormat
+        });
     }
 
     async readQualityProfile(id: number): Promise<ArrQualityProfileRecord> {
