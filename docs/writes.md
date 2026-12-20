@@ -380,8 +380,8 @@ exercise. Where the tool has its own section, the same path carries an
 
 | Tool | Service | What | Why |
 | --- | --- | --- | --- |
-| `get_instance_options` | `radarr` | TRaSH profile and naming comparisons | Tested with recorded profile data and a naming mock based on the API spec. |
-| `get_instance_options` | `sonarr` | TRaSH profile and naming comparisons | Tested with recorded profile data and a naming mock based on the API spec. |
+| `get_instance_options` | `radarr` | TRaSH profile comparison | Tested with recorded profile data. |
+| `get_instance_options` | `sonarr` | TRaSH profile comparison | Tested with recorded profile data. |
 | `get_playback` | `plex` | Reading a non-zero `viewOffset` as resume and the rest as next-up, in `/library/onDeck`; the play webhook dropping someone else's play, and a play on another server the account owns | Plex marks neither kind, and nobody has checked the split against a live server with an in-progress item; the read itself is captured. Only the owner's own plays on one server were posted to the webhook, so its drop rests on Plex's `user`, `owner` and `Server.uuid` |
 | `get_playback` | `emby` | What a session is transcoded to and why, and the codecs of its tracks | The captured session was a direct play with no track list, so only its play method and container are proven |
 | `pause_downloads` | `qbittorrent` | Pause, resume and the speed limit, on both the v4 and v5 verbs, and the `arr-mcp-paused` tag | No qBittorrent on the maintainer's stack; written from the WebUI API description |
