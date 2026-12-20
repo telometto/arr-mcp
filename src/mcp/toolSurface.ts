@@ -66,7 +66,6 @@ export const TOOL_SERVICES: Readonly<Record<string, readonly ServiceId[]>> = {
     fix_metadata: ['jellyfin', 'emby', 'plex', 'grimmory', 'lidarr'],
     get_profile_issues: ['radarr', 'sonarr', 'whisparr'],
     fix_profile: ['radarr', 'sonarr', 'whisparr'],
-    get_instance_options: ['radarr', 'sonarr', 'whisparr', 'lidarr'],
     get_wanted: ['radarr', 'sonarr', 'lidarr'],
     get_calendar: ['radarr', 'sonarr', 'whisparr', 'lidarr'],
     get_blocklist: ['radarr', 'sonarr', 'whisparr', 'lidarr'],
