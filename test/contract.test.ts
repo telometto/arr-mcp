@@ -140,6 +140,11 @@ const CONTRACTS: Record<string, ServiceContract> = {
     radarr: {
         spec: 'specs/radarr.json',
         dependencies: [
+            {
+                path: '/api/v3/config/naming',
+                fixture: 'test/fixtures/radarr/naming.json',
+                fields: ['movieFolderFormat', 'standardMovieFormat']
+            },
             { path: '/api/v3/system/status', method: 'get', fixture: 'test/fixtures/radarr/system-status.json', fields: ['version'] },
             { path: '/api/v3/diskspace', method: 'get', fixture: 'test/fixtures/radarr/diskspace.json', fields: ['path', 'label', 'freeSpace', 'totalSpace'] },
             { path: '/api/v3/system/task', method: 'get', fixture: 'test/fixtures/radarr/system-task.json', fields: ['taskName', 'lastExecution'] },
@@ -210,6 +215,11 @@ const CONTRACTS: Record<string, ServiceContract> = {
     sonarr: {
         spec: 'specs/sonarr.json',
         dependencies: [
+            {
+                path: '/api/v3/config/naming',
+                fixture: 'test/fixtures/sonarr/naming.json',
+                fields: ['seriesFolderFormat', 'seasonFolderFormat', 'standardEpisodeFormat', 'dailyEpisodeFormat', 'animeEpisodeFormat']
+            },
             { path: '/api/v3/system/status', method: 'get', fixture: 'test/fixtures/sonarr/system-status.json', fields: ['version'] },
             { path: '/api/v3/diskspace', method: 'get', fixture: 'test/fixtures/sonarr/diskspace.json', fields: ['path', 'label', 'freeSpace', 'totalSpace'] },
             {
@@ -1602,22 +1612,15 @@ describe('specDeclaresField', () => {
     });
 });
 
-// Naming has no recorded responses yet. Keep both comparison reads tied to
-// the vendored paths and field names until a live capture can check them too.
-describe.each(['radarr', 'sonarr'])('%s guide comparison reads', service => {
-    const spec = read(`specs/${service}.json`);
-    const naming = service === 'radarr'
-        ? ['movieFolderFormat', 'standardMovieFormat']
-        : ['seriesFolderFormat', 'seasonFolderFormat', 'standardEpisodeFormat', 'dailyEpisodeFormat', 'animeEpisodeFormat'];
-    const profile = [
-        'id', 'name', 'cutoff', 'upgradeAllowed', 'minFormatScore', 'cutoffFormatScore', 'minUpgradeFormatScore',
-        'items.allowed', 'items.id', 'items.name', 'items.quality.name', 'items.quality.id', 'items.items',
-        'formatItems.name', 'formatItems.score', ...(service === 'radarr' ? ['language.name'] : [])
-    ];
-    for (const [path, fields] of [['/api/v3/config/naming', naming], ['/api/v3/qualityprofile/{id}', profile]] as const) {
-        it(`declares the fields read from GET ${path}`, () => {
-            const schema = resolveResponseSchema(spec, path, 'get');
-            expect(fields.filter(field => !specDeclaresField(spec, schema, field))).toEqual([]);
-        });
-    }
+describe.each(['radarr', 'sonarr'])('%s guide profile comparison', service => {
+    it('declares the fields read from GET /api/v3/qualityprofile/{id}', () => {
+        const spec = read(`specs/${service}.json`);
+        const schema = resolveResponseSchema(spec, '/api/v3/qualityprofile/{id}', 'get');
+        const fields = [
+            'id', 'name', 'cutoff', 'upgradeAllowed', 'minFormatScore', 'cutoffFormatScore', 'minUpgradeFormatScore',
+            'items.allowed', 'items.id', 'items.name', 'items.quality.name', 'items.quality.id', 'items.items',
+            'formatItems.name', 'formatItems.score', ...(service === 'radarr' ? ['language.name'] : [])
+        ];
+        expect(fields.filter(field => !specDeclaresField(spec, schema, field))).toEqual([]);
+    });
 });
