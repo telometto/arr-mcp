@@ -1,5 +1,5 @@
 import * as z from 'zod/v4';
-import { applyLimit, DEFAULT_LIMIT, LimitSchema, OffsetSchema } from '../core/shape.ts';
+import { applyLimit, DEFAULT_LIMIT, LimitSchema, listText, OffsetSchema } from '../core/shape.ts';
 import { hasNaming, hasProfileRead, type ServiceAdapter } from '../services/types.ts';
 import { resolveInstance } from './resolveInstance.ts';
 import { MediaServer, type TrashGuides } from '../services/trashGuides.ts';
@@ -29,6 +29,55 @@ const filters: Record<Request['action'], (keyof Request)[]> = {
     compare_profile: ['profile', 'profile_id']
 };
 
+const differenceCount = (n: number) => n === 0 ? 'No differences.' : `${n} difference${n === 1 ? '' : 's'}.`;
+
+function namingText(item: Awaited<ReturnType<TrashGuides['naming']>>, instance: string) {
+    const heading = `${instance} naming (${item.media_server}).`;
+    if ('differences' in item) {
+        return listText(`${heading} ${differenceCount(item.differences.length)}`, item.differences,
+            d => `${d.field} ${d.current || 'unset'} -> ${d.recommended}`);
+    }
+    return listText(heading, Object.entries(item.recommended), ([field, value]) => `${field} = ${value}`);
+}
+
+const valueText = (value: string | string[] | boolean | number | null) =>
+    Array.isArray(value) ? value.join(', ') || 'none' : value ?? 'unset';
+
+function profileText(item: Awaited<ReturnType<TrashGuides['profile']>>) {
+    const title = `${item.name} (${item.id})`;
+    if ('differences' in item) {
+        const changes = item.differences.map(d => {
+            if ('action' in d) {
+                if (d.action === 'review') return `Review ${d.name} (local score ${d.current})`;
+                if (d.action === 'add') return d.recommended === null ? `Add ${d.name}` : `Add ${d.name} (score ${d.recommended})`;
+                return `Rescore ${d.name} ${d.current} -> ${d.recommended}`;
+            }
+            const label = 'name' in d ? `${d.field} ${d.name}` : d.field;
+            return `${label} ${valueText(d.current)} -> ${valueText(d.recommended)}`;
+        });
+        const count = changes.length === 0 && item.conditional.length > 0
+            ? 'No required changes.' : differenceCount(changes.length);
+        return listText(`${item.instance} profile ${item.profileId}. ${count}`, [
+            `${item.localName} compared with ${title}`,
+            ...changes,
+            ...item.conditional.map(d => {
+                const scores = `${d.current ?? 'missing'} -> ${d.recommended ?? 'no published score'}`;
+                return `Conditional (${d.group}) ${d.name} ${scores} ${d.description}`.trimEnd();
+            }),
+            item.unscored.length ? `No published score for ${item.unscored.join(', ')}` : ''
+        ], line => line);
+    }
+    return listText('TRaSH profile', [
+        title, item.description,
+        `Cutoff = ${item.cutoff}, upgrades ${item.upgradeAllowed ? 'enabled' : 'disabled'}`,
+        `Minimum score ${item.minFormatScore}, cutoff score ${item.cutoffFormatScore}, minimum upgrade score ${item.minUpgradeFormatScore}`,
+        item.language ? `Language = ${item.language}` : '',
+        ...item.qualities.filter(q => q.allowed).map(q => `Allow ${q.name}${q.items?.length ? ` (${q.items.join(', ')})` : ''}`),
+        `Score set = ${item.scoreSet}`,
+        ...item.customFormats.map(f => `${f.name} = ${f.score ?? 'no published score'}`)
+    ], line => line);
+}
+
 export async function readGuide(
     guides: TrashGuides,
     input: Request,
@@ -48,42 +97,52 @@ export async function readGuide(
         const full = adapters.find(a => a.type === app && a.id.toLowerCase() === instance?.toLowerCase());
         return full ?? resolveInstance(adapters, app, instance);
     };
-    let items: unknown[];
+    const reply = <T extends { items: unknown[] }>(result: T, text: string) => ({
+        content: [{ type: 'text' as const, text }],
+        structuredContent: { app, action, ...result, degraded: [] }
+    });
+    const page = <T>(items: T[], line: (item: T) => string) => {
+        const result = applyLimit(items, input.limit ?? DEFAULT_LIMIT, input.offset);
+        const offset = result.offset ? ` (offset ${result.offset})` : '';
+        const label = app === 'radarr' ? 'Radarr' : 'Sonarr';
+        const summary = `${label} ${action}, ${result.returned} of ${result.total}${offset}.`;
+        return reply(result, listText(summary, result.items, line));
+    };
     switch (action) {
         case 'formats':
-            items = await guides.formats(app, input.category);
-            break;
+            return page(await guides.formats(app, input.category), f => {
+                const score = f.defaultScore === null ? 'no default score' : `default score ${f.defaultScore}`;
+                return `${f.name} (${f.id}), ${f.categories.join(', ')}, ${score}`;
+            });
         case 'sizes':
-            items = await guides.sizes(app, input.type);
-            break;
+            return page(await guides.sizes(app, input.type), row => {
+                const sizes = row.qualities.map(q => `${q.quality} min ${q.min}, preferred ${q.preferred}, max ${q.max}`);
+                return `${row.type} (${row.unit}) ${sizes.join(' | ')}`;
+            });
         case 'profiles':
-            items = await guides.profiles(app, input.query);
-            break;
+            return page(await guides.profiles(app, input.query), p => `${p.name} (${p.id})`);
         case 'compare_profile': {
             if (!input.profile || !input.profile_id) throw new Error('Pass the guide profile and the local profile_id.');
             const adapter = selected();
             if (!hasProfileRead(adapter)) throw new Error('This instance cannot read quality profiles.');
             const record = await adapter.readQualityProfile(input.profile_id);
-            items = [await guides.profile(app, input.profile, { instance: adapter.id, id: input.profile_id, record })];
-            break;
+            const item = await guides.profile(app, input.profile, { instance: adapter.id, id: input.profile_id, record });
+            return reply({ items: [item] }, profileText(item));
         }
-        case 'profile':
+        case 'profile': {
             if (!input.profile) throw new Error('Pass profile with the id from profiles.');
-            items = [await guides.profile(app, input.profile)];
-            break;
+            const item = await guides.profile(app, input.profile);
+            return reply({ items: [item] }, profileText(item));
+        }
         case 'compare_naming': {
             const adapter = selected();
             if (!hasNaming(adapter)) throw new Error('This instance cannot read naming settings.');
-            items = [{ instance: adapter.id, ...await guides.naming(app, media_server, await adapter.readNaming()) }];
-            break;
+            const item = await guides.naming(app, media_server, await adapter.readNaming());
+            return reply({ items: [{ instance: adapter.id, ...item }] }, namingText(item, adapter.id));
         }
-        case 'naming':
-            items = [await guides.naming(app, media_server)];
-            break;
+        case 'naming': {
+            const item = await guides.naming(app, media_server);
+            return reply({ items: [item] }, namingText(item, app));
+        }
     }
-    const result = filters[action].includes('limit')
-        ? applyLimit(items, input.limit ?? DEFAULT_LIMIT, input.offset)
-        : { items };
-    const structuredContent = { app, action, ...result, degraded: [] };
-    return { content: [{ type: 'text' as const, text: JSON.stringify(structuredContent) }], structuredContent };
 }
