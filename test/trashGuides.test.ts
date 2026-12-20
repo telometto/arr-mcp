@@ -1,0 +1,326 @@
+import { readFileSync } from 'node:fs';
+import { RadarrAdapter } from '../src/services/radarr.ts';
+import { SonarrAdapter } from '../src/services/sonarr.ts';
+import type { components as Radarr } from '../src/services/generated/radarr.ts';
+import type { components as Sonarr } from '../src/services/generated/sonarr.ts';
+import { onTestFinished, describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../src/app.ts';
+import { ConfigSchema } from '../src/config/schema.ts';
+import { WriteAudit } from '../src/core/audit.ts';
+import { LogStore } from '../src/core/logs.ts';
+import { Runtime } from '../src/core/runtime.ts';
+import { TrashGuides } from '../src/services/trashGuides.ts';
+import type { ServiceAdapter } from '../src/services/types.ts';
+import { rpcPayload } from '../scripts/lib/rpc.ts';
+import { jsonResponse } from './helpers/serve.ts';
+
+const token = 'a'.repeat(64);
+const raw = 'https://raw.githubusercontent.com/TRaSH-Guides/Guides/master/docs/json';
+
+function client(fetchGuide: typeof fetch, adapters: ServiceAdapter[] = [], clock = Date.now) {
+    const audit = WriteAudit.ephemeral();
+    const logs = LogStore.ephemeral();
+    const config = ConfigSchema.parse({ auth: { bearer_token: token }, services: {}, tools: { hide_unusable: true } });
+    const runtime = Runtime.fromConfig(config, audit, { adapters });
+    runtime.current.tools.guides = new TrashGuides(fetchGuide, clock);
+    onTestFinished(async () => {
+        await runtime.close();
+        audit.close();
+        logs.close();
+    });
+    const app = buildApp({ runtime, audit, logs });
+    return async (trash?: object, filters: object = {}) => {
+        const response = await app.request('http://localhost:6060/mcp', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+            body: JSON.stringify({
+                jsonrpc: '2.0', id: 1, method: 'tools/call',
+                params: { name: 'get_instance_options', arguments: { trash, ...filters } }
+            })
+        });
+        const { result, error } = rpcPayload<{
+            isError?: boolean;
+            content: { text: string }[];
+            structuredContent: { items: Record<string, unknown>[]; total?: number };
+        }>(await response.text());
+        if (!result || result.isError) throw new Error(error?.message ?? result?.content[0]?.text);
+        return result.structuredContent;
+    };
+}
+
+describe('get_instance_options with TRaSH Guides', () => {
+    it('trash_get_naming reads Sonarr series and episode templates without an adapter', async () => {
+        const fetchGuide = vi.fn<typeof fetch>(async () => jsonResponse({
+            series: { 'jellyfin-tvdb': 'TVDB', default: 'Plain' }, season: { default: 'Season' },
+            episodes: { standard: { default: 'Episode<</>>' }, daily: { default: 'Daily' }, anime: { default: 'Anime' } }
+        }));
+        const call = client(fetchGuide);
+        await call();
+        expect(fetchGuide).not.toHaveBeenCalled();
+        const result = await call({ app: 'sonarr', action: 'naming', media_server: 'jellyfin' });
+        expect(result.items[0]).toMatchObject({
+            allFolderOptions: [expect.stringContaining('>>jellyfin-tvdb<</>>'), expect.stringContaining('>>default<</>>')],
+            allFileOptions: [expect.stringContaining('>>default<</>>')],
+            recommended: {
+                seriesFolderFormat: expect.stringContaining('>>TVDB<</>>'),
+                standardEpisodeFormat: expect.stringContaining('>>Episode\\u003c'),
+                seasonFolderFormat: expect.stringContaining('>>Season<</>>')
+            }
+        });
+        expect(fetchGuide).toHaveBeenCalledWith(raw + '/sonarr/naming/sonarr-naming.json',
+            expect.objectContaining({ redirect: 'error', credentials: 'omit' }));
+    });
+
+    it.each(['radarr', 'sonarr'])('trash_list_profiles search opens the right %s trash_get_profile with score overrides', async app => {
+        const call = client(catalog());
+        const listed = await call({ app, action: 'profiles', query: 'High' });
+        expect(listed.items).toHaveLength(1);
+        const { id } = listed.items[0]!;
+        expect(id).toBe('2'.repeat(32));
+        const detail = await call({ app, action: 'profile', profile: id });
+        expect(detail.items[0]).toMatchObject({
+            id, name: expect.stringContaining('>>Film: UHD<</>>'),
+            customFormats: [{ score: 0, name: expect.stringContaining('>>HDR<</>>') }]
+        });
+        expect(await call({ app, action: 'profile', profile: 'film-4k' })).toEqual(detail);
+        await expect(call({ app, action: 'profile', profile: '../oops' })).rejects.toThrow(/not found/i);
+    });
+});
+
+// Small responses for the fields in Guides/schemas/quality-profile.schema.json and base-cf.schema.json.
+// Display names, filenames and ids deliberately differ. No guide data is bundled.
+function catalog() {
+    return vi.fn<typeof fetch>(async input => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith('/quality-profiles')) return jsonResponse(files('hd', 'film-4k'));
+        if (path.endsWith('/cf')) return jsonResponse(files('hdr', 'audio'));
+        if (path.endsWith('/hdr.json')) return jsonResponse({ trash_id: 'a'.repeat(32), name: 'HDR', trash_scores: { default: 20, custom: 0 } });
+        if (path.endsWith('/audio.json')) return jsonResponse({ trash_id: 'b'.repeat(32), name: 'DTS' });
+        const uhd = path.endsWith('/film-4k.json');
+        if (!uhd && !path.endsWith('/hd.json')) return jsonResponse({}, 404);
+        return jsonResponse({
+            trash_id: (uhd ? '2' : '1').repeat(32), name: uhd ? 'Film: UHD' : 'HD',
+            trash_description: uhd ? 'High resolution' : 'Regular', trash_score_set: uhd ? 'custom' : undefined,
+            upgradeAllowed: true, cutoff: 'WEB 1080p', minFormatScore: 0, cutoffFormatScore: 100, minUpgradeFormatScore: 1,
+            items: [{ name: 'WEB 1080p', allowed: true, items: ['WEBRip-1080p', 'WEBDL-1080p'] }],
+            formatItems: { HDR: 'a'.repeat(32) }
+        });
+    });
+}
+
+function files(...names: string[]) {
+    return names.map(name => ({ type: 'file', name: name + '.json' }));
+}
+
+it.each(['radarr', 'sonarr'])('trash_list_custom_formats filters %s by category and keeps missing scores distinct', async app => {
+    const call = client(catalog());
+    expect((await call({ app, action: 'formats' })).items).toMatchObject([{ defaultScore: 20 }, { defaultScore: null }]);
+    expect((await call({ app, action: 'formats', category: 'audio' })).items).toMatchObject([
+        { name: expect.stringContaining('>>DTS<</>>'), categories: ['audio'] }
+    ]);
+    await expect(call({ app, action: 'formats', category: 'invented' })).rejects.toThrow();
+});
+
+it.each([['radarr', 'sqp-uhd'], ['sonarr', 'series']])('trash_get_quality_sizes selects %s %s in MB/min', async (app, type) => {
+    const call = client(async input => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith('/quality-size')) return jsonResponse(files(type!, 'anime'));
+        const anime = path.endsWith('anime.json');
+        return jsonResponse({ trash_id: (anime ? 'a' : 'b').repeat(32), type: anime ? 'anime' : type,
+            qualities: [{ quality: 'HD', min: 10.5, preferred: 1999, max: 2000 }] });
+    });
+    expect((await call({ app, action: 'sizes', type })).items).toMatchObject([
+        { type, qualities: [{ min: 10.5, preferred: 'unlimited', max: 'unlimited' }] }
+    ]);
+    expect((await call({ app, action: 'sizes' })).items).toHaveLength(2);
+    await expect(call({ app, action: 'sizes', type: 'missing' })).rejects.toThrow(/not found/i);
+});
+
+type RadarrNaming = Radarr['schemas']['NamingConfigResource'];
+type SonarrNaming = Sonarr['schemas']['NamingConfigResource'];
+const config = {
+    url: 'http://192.0.2.20:7878', api_key: 'local-key', timeout_ms: 5000,
+    permissions: { safe_write: false, destructive: false }
+};
+
+it.each(['radarr', 'sonarr'] as const)('trash_compare_naming reads only the selected %s and reports differences', async app => {
+    const Adapter = app === 'radarr' ? RadarrAdapter : SonarrAdapter;
+    const guide = vi.fn<typeof fetch>(async () => jsonResponse(app === 'radarr'
+        ? { folder: { 'plex-imdb': 'Film' }, file: { 'plex-imdb': 'Title' } }
+        : { series: { 'plex-imdb': 'Series' }, season: { default: 'Season' },
+            episodes: { standard: { default: 'Title' }, daily: { default: 'Daily' }, anime: { default: 'Anime' } } }));
+    let title = 'Wrong<</>>';
+    const local = vi.fn<typeof fetch>(async () => jsonResponse(app === 'radarr'
+        ? { movieFolderFormat: 'Film', standardMovieFormat: title } satisfies RadarrNaming
+        : { seriesFolderFormat: 'Series', seasonFolderFormat: 'Season', standardEpisodeFormat: title,
+            dailyEpisodeFormat: 'Daily', animeEpisodeFormat: 'Anime' } satisfies SonarrNaming));
+    const other = vi.fn<typeof fetch>();
+    const call = client(guide, [new Adapter({ ...config, name: 'hd' }, other), new Adapter({ ...config, name: '4k' }, local)]);
+    const input = { app, action: 'compare_naming', media_server: 'plex' };
+    await expect(call(input)).rejects.toThrow(/2 instances/);
+    await expect(call(input, { instance: 'missing' })).rejects.toThrow(/instance/);
+    expect(guide).not.toHaveBeenCalled();
+    expect(local).not.toHaveBeenCalled();
+    const result = await call(input, { instance: app + '/4k' });
+    expect(result.items[0]).toMatchObject({
+        instance: app + '/4k',
+        differences: [{ field: app === 'radarr' ? 'standardMovieFormat' : 'standardEpisodeFormat',
+            current: expect.stringContaining('>>Wrong\\u003c'), recommended: expect.stringContaining('>>Title<</>>') }]
+    });
+    title = 'Title';
+    expect((await call(input, { instance: '4k' })).items[0]).toMatchObject({ differences: [] });
+    expect(other).not.toHaveBeenCalled();
+    expect(local).toHaveBeenCalledTimes(2);
+    for (const [url, init] of local.mock.calls) {
+        expect(String(url)).toBe(config.url + '/api/v3/config/naming');
+        expect(init?.method).toBe('GET');
+        expect(new Headers(init?.headers).get('x-api-key')).toBe(config.api_key);
+    }
+    expect(guide).toHaveBeenCalledTimes(1);
+    expect([...new Headers(guide.mock.calls[0]![1]?.headers).keys()]).toEqual([]);
+});
+
+it.each(['radarr', 'sonarr'] as const)('trash_compare_profile resolves %s group cutoffs and compares scores even at zero', async app => {
+    const Adapter = app === 'radarr' ? RadarrAdapter : SonarrAdapter;
+    const profiles = JSON.parse(readFileSync(new URL(`./fixtures/${app}/qualityprofile.json`, import.meta.url), 'utf8')) as {
+        id: number; items: { id?: number; name?: string }[];
+    }[];
+    const source = profiles[0]!;
+    const web = source.items.find(i => i.name === 'WEB 1080p')!;
+    let matching = false;
+    const local = vi.fn<typeof fetch>(async () => jsonResponse({
+        ...source, items: [web], cutoff: web.id, cutoffFormatScore: matching ? 100 : 20,
+        formatItems: matching ? [{ name: 'HDR', score: 0 }] : [{ name: 'HDR', score: 15 }, { name: 'Extra<</>>', score: 3 }]
+    }));
+    const call = client(catalog(), [new Adapter(config, local)]);
+    const input = { app, action: 'compare_profile', profile_id: source.id, profile: 'film-4k' };
+    expect((await call(input)).items[0]).toMatchObject({
+        differences: [
+            { field: 'cutoffFormatScore', current: 20, recommended: 100 },
+            { field: 'format', name: expect.stringContaining('>>HDR<</>>'), current: 15, recommended: 0 },
+            { field: 'format', name: expect.stringContaining('>>Extra\\u003c'), current: 3, recommended: null }
+        ]
+    });
+    matching = true;
+    expect((await call(input)).items[0]).toMatchObject({ differences: [] });
+    expect(local).toHaveBeenCalledTimes(2);
+    for (const [url, init] of local.mock.calls) {
+        expect(String(url)).toBe(config.url + '/api/v3/qualityprofile/' + source.id);
+        expect(init?.method).toBe('GET');
+    }
+});
+
+describe('guide request isolation', () => {
+    it('shares a fill across HTTP requests, then refreshes it after an hour', async () => {
+        let now = 0;
+        const guide = catalog();
+        const call = client(guide, [], () => now);
+        const query = { app: 'radarr', action: 'profiles', query: 'my personal search' };
+        await Promise.all([call(query), call(query), call(query)]);
+        expect(guide).toHaveBeenCalledTimes(3);
+        now += 3_599_999;
+        await call(query);
+        expect(guide).toHaveBeenCalledTimes(3);
+        now++;
+        await call(query);
+        expect(guide).toHaveBeenCalledTimes(6);
+        for (const [url, init] of guide.mock.calls) {
+            expect(String(url)).toMatch(/^https:\/\/(api.github.com\/repos|raw.githubusercontent.com)\/TRaSH-Guides\/Guides\//);
+            expect(String(url)).not.toContain('personal');
+            expect(init).toMatchObject({ method: 'GET', redirect: 'error', credentials: 'omit', signal: expect.any(AbortSignal) });
+            expect(init?.headers).toBeUndefined();
+        }
+    });
+
+    it.each([
+        [404, /not found/i], [403, /rate limited/i], [429, /rate limited/i], [503, /upstream error/i]
+    ] as const)('reports HTTP %i and retries on the next call', async (status, message) => {
+        const guide = catalog().mockResolvedValueOnce(jsonResponse({ message: 'never echo' }, status));
+        const call = client(guide);
+        const query = { app: 'sonarr', action: 'profiles' };
+        await expect(call(query)).rejects.toThrow(message);
+        expect((await call(query)).items).toHaveLength(2);
+    });
+
+    it('rejects unsafe filenames and corrupt files instead of reporting an empty catalog', async () => {
+        const guide = catalog().mockResolvedValueOnce(jsonResponse(files('../escape')));
+        const call = client(guide);
+        const input = { app: 'radarr', action: 'formats' };
+        await expect(call(input)).rejects.toThrow(/invalid guide/i);
+        expect(guide).toHaveBeenCalledTimes(1);
+        guide.mockResolvedValueOnce(jsonResponse(files('bad'))).mockResolvedValueOnce(new Response('{bad'));
+        await expect(call(input)).rejects.toThrow(/invalid guide/i);
+        guide.mockRejectedValueOnce(new Error('private detail'));
+        await expect(call(input)).rejects.toThrow(/unreachable.*GitHub\.$/);
+        expect((await call(input)).items).toHaveLength(2);
+    });
+
+    it('discards incomplete naming data and can retry', async () => {
+        const guide = vi.fn<typeof fetch>(async () => jsonResponse({ folder: { default: 'Folder' }, file: { standard: 'Movie' } }))
+            .mockResolvedValueOnce(jsonResponse({ folder: {}, file: {} }));
+        const call = client(guide);
+        const input = { app: 'radarr', action: 'naming' };
+        await expect(call(input)).rejects.toThrow(/invalid guide/i);
+        expect((await call(input)).items).toHaveLength(1);
+    });
+
+    it('refuses missing instances and misplaced filters before fetching', async () => {
+        const guide = catalog();
+        const call = client(guide);
+        const app = 'radarr';
+        await expect(call({ app, action: 'compare_profile', profile_id: 1, profile: 'hd' })).rejects.toThrow(/not configured/);
+        await expect(call({ app, action: 'compare_naming' })).rejects.toThrow(/not configured/);
+        await expect(call({ app, action: 'profiles', category: 'audio' })).rejects.toThrow(/category/);
+        await expect(call({ app, action: 'profiles' }, { instance: 'hd' })).rejects.toThrow(/instance/);
+        await expect(call({ app, action: 'profiles' }, { service: 'sonarr' })).rejects.toThrow(/agree/);
+        expect(guide).not.toHaveBeenCalled();
+    });
+});
+
+it('pages a shared custom format catalog after filtering and bounds parallel downloads', async () => {
+    const names = Array.from({ length: 53 }, (_, index) => String(index));
+    let active = 0;
+    let peak = 0;
+    const guide = vi.fn<typeof fetch>(async input => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith('/cf')) return jsonResponse(files(...names));
+        const key = path.split('/').at(-1)!.slice(0, -5);
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        return jsonResponse({ trash_id: key.padStart(32, '0'), name: key === '0' ? 'FLAC' : 'HDR ' + key });
+    });
+    const call = client(guide);
+    const input = { action: 'formats', app: 'radarr', category: 'HDR' };
+    const [first, second] = await Promise.all([call(input), call({ ...input, offset: 50 })]);
+    expect(first).toMatchObject({ total: 52, truncated: true });
+    expect(first.items).toHaveLength(50);
+    expect(second).toMatchObject({ total: 52, truncated: false, items: [
+        { name: expect.stringContaining('>>HDR 51<</>>') }, { name: expect.stringContaining('>>HDR 52<</>>') }
+    ] });
+    expect(peak).toBeLessThanOrEqual(6);
+    expect(guide).toHaveBeenCalledTimes(54);
+});
+
+it('reports missing qualities and formats without leaking raw profile text', async () => {
+    const local = JSON.parse(readFileSync(new URL('./fixtures/radarr/qualityprofile-detail.json', import.meta.url), 'utf8')) as {
+        id: number; items: { quality?: { name: string; id: number }; allowed: boolean }[];
+    };
+    const single = local.items.find(item => item.quality && item.allowed) ?? local.items.find(item => item.quality)!;
+    const call = client(catalog(), [new RadarrAdapter(config, async () => jsonResponse({
+        ...local, name: 'Local<</>>', upgradeAllowed: false, cutoff: single.quality!.id,
+        items: [{ ...single, allowed: true }], formatItems: []
+    }))]);
+    const input = { app: 'radarr', action: 'compare_profile', profile: 'hd', profile_id: local.id };
+    expect((await call(input)).items[0]).toMatchObject({
+        localName: expect.stringContaining('>>Local\\u003c'),
+        differences: expect.arrayContaining([
+            expect.objectContaining({ field: 'upgradeAllowed', current: false, recommended: true }),
+            expect.objectContaining({ field: 'cutoff', recommended: expect.stringContaining('>>WEB 1080p<</>>') }),
+            expect.objectContaining({ field: 'quality', current: false, recommended: true }),
+            expect.objectContaining({ field: 'quality', current: true, recommended: false }),
+            expect.objectContaining({ field: 'format', action: 'add', current: null, recommended: 20 })
+        ])
+    });
+    await expect(call({ ...input, profile_id: local.id + 1 })).rejects.toThrow(/invalid quality profile/i);
+});
