@@ -1,3 +1,4 @@
+import type { components } from './generated/radarr.ts';
 import { aliasesOf } from '../core/titleMatch.ts';
 import type { ConfigByService } from '../config/schema.ts';
 import { LIBRARY_TTL_MS } from '../core/cache.ts';
@@ -19,7 +20,7 @@ import {
     readTags,
     tagLabels
 } from './arrAdd.ts';
-import { readArrProfileDiagnostics, readArrQualityProfile, updateArrQualityProfile } from './arrProfiles.ts';
+import { namingFormats, readArrProfileDiagnostics, readArrQualityProfile, updateArrQualityProfile } from './arrProfiles.ts';
 import { readArrHistory } from './arrHistory.ts';
 import { compareVersions, parseVersion } from './versions.ts';
 import { arrGrabRecorded, traceArrDownload } from './arrDownloadTrace.ts';
@@ -73,6 +74,8 @@ import {
     type ArrQualityProfileRecord,
     type ProfileDiagnosticsCapable,
     type ProfileDiagnosticsData,
+    type NamingCapable,
+    type NamingFormats,
     type ProfileFixCapable,
     type QualityProfile,
     type QueueRemoveCapable,
@@ -159,6 +162,7 @@ export class RadarrAdapter
         ReleaseSearchCapable,
         ProfileDiagnosticsCapable,
         ProfileFixCapable,
+        NamingCapable,
         SeedCriteriaCapable
 {
     protected readonly scanTask = LIBRARY_SCAN_TASK;
@@ -255,6 +259,14 @@ export class RadarrAdapter
 
     async readProfileDiagnostics(): Promise<ProfileDiagnosticsData> {
         return readArrProfileDiagnostics(this.http);
+    }
+
+    async readNaming(): Promise<NamingFormats> {
+        const data = await this.http.get<components['schemas']['NamingConfigResource']>(`${this.http.apiRoot}/config/naming`);
+        return namingFormats(this.id, {
+            movieFolderFormat: data?.movieFolderFormat,
+            standardMovieFormat: data?.standardMovieFormat
+        });
     }
 
     async readQualityProfile(id: number): Promise<ArrQualityProfileRecord> {
