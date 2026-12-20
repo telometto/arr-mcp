@@ -121,19 +121,36 @@ it.each(['radarr', 'sonarr'])('trash_list_custom_formats filters %s by category 
     await expect(call({ app, action: 'formats', category: 'invented' })).rejects.toThrow();
 });
 
-it.each([['radarr', 'sqp-uhd'], ['sonarr', 'series']])('trash_get_quality_sizes selects %s %s in MB/min', async (app, type) => {
+it.each([
+    { app: 'sonarr', type: 'series', min: 15, preferred: 995, max: 1000 },
+    { app: 'radarr', type: 'sqp-uhd', min: 12.5, preferred: 1999, max: 2000 }
+])('trash_get_quality_sizes keeps $app preferred sizes numeric when the maximum is unlimited', async row => {
+    const { app, type, min, preferred, max } = row;
     const call = client(async input => {
         const path = new URL(String(input)).pathname;
-        if (path.endsWith('/quality-size')) return jsonResponse(files(type!, 'anime'));
+        if (path.endsWith('/quality-size')) return jsonResponse(files(type, 'anime'));
         const anime = path.endsWith('anime.json');
         return jsonResponse({ trash_id: (anime ? 'a' : 'b').repeat(32), type: anime ? 'anime' : type,
-            qualities: [{ quality: 'HD', min: 10.5, preferred: 1999, max: 2000 }] });
+            qualities: [{ quality: 'WEBDL-1080p', min: anime ? 5 : min, preferred, max }] });
     });
-    expect((await call({ app, action: 'sizes', type })).items).toMatchObject([
-        { type, qualities: [{ min: 10.5, preferred: 'unlimited', max: 'unlimited' }] }
+    const expected = { type, unit: 'MB/min', qualities: [{ min, preferred, max: 'unlimited' }] };
+    expect((await call({ app, action: 'sizes', type })).items).toMatchObject([expected]);
+    expect((await call({ app, action: 'sizes', type: 'anime' })).items).toMatchObject([
+        { type: 'anime', qualities: [{ min: 5, preferred, max: 'unlimited' }] }
     ]);
     expect((await call({ app, action: 'sizes' })).items).toHaveLength(2);
     await expect(call({ app, action: 'sizes', type: 'missing' })).rejects.toThrow(/not found/i);
+});
+
+it('trash_get_quality_sizes preserves finite Radarr streaming limits', async () => {
+    const call = client(async input => new URL(String(input)).pathname.endsWith('/quality-size')
+        ? jsonResponse(files('sqp-streaming'))
+        : jsonResponse({
+            trash_id: 'a'.repeat(32), type: 'sqp-streaming',
+            qualities: [{ quality: 'WEBDL-720p', min: 12.5, preferred: 84.7, max: 85.7 }]
+        }));
+    const result = await call({ app: 'radarr', action: 'sizes', type: 'sqp-streaming' });
+    expect(result.items).toMatchObject([{ qualities: [{ min: 12.5, preferred: 84.7, max: 85.7 }] }]);
 });
 
 type RadarrNaming = Radarr['schemas']['NamingConfigResource'];

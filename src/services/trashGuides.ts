@@ -159,12 +159,13 @@ export class TrashGuides {
         const rows = await this.#collection(app, 'quality-size', size);
         const found = rows.filter(({ data }) => type === undefined || data.type === type.toLowerCase());
         if (!found.length) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown size type. Omit type to list them.');
+        const unlimitedMax = app === 'sonarr' ? 1000 : 2000;
         return found.map(({ data }) => ({
             type: data.type, unit: 'MB/min',
             qualities: data.qualities.map(q => ({
                 quality: fence(q.quality, 'quality'), min: q.min,
-                preferred: q.preferred === 1999 ? 'unlimited' : q.preferred,
-                max: q.max === 2000 ? 'unlimited' : q.max
+                preferred: q.preferred,
+                max: q.max === unlimitedMax ? 'unlimited' : q.max
             }))
         }));
     }
