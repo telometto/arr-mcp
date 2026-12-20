@@ -74,6 +74,10 @@ describe('MCP over stdio', () => {
                 result?: { tools: { name: string }[] };
             };
             expect(listed.result?.tools.map(t => t.name).sort()).toEqual([...TOOL_NAMES].sort());
+            expect(listed.result?.tools.find(t => t.name === 'get_instance_options')).toMatchObject({
+                annotations: { readOnlyHint: true },
+                inputSchema: { properties: { trash: { properties: { app: { enum: ['radarr', 'sonarr'] } } } } }
+            });
             // Seeded like any first start, so the same directory later opens in the config UI.
             expect(await readFile(join(dir, 'config.yaml'), 'utf8')).toContain('auth:');
         } finally {
