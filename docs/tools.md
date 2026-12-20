@@ -257,9 +257,9 @@ tests:
 
 | Stack | Tools listed | `tools/list` | Roughly |
 | --- | --- | --- | --- |
-| Nothing configured yet | 44 | 115,768 bytes | 28,900 tokens |
-| Radarr, Sonarr, SABnzbd, Jellyfin | 36 | 84,267 bytes | 21,100 tokens |
-| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 42 | 104,521 bytes | 26,100 tokens |
+| Nothing configured yet | 44 | 115,774 bytes | 28,900 tokens |
+| Radarr, Sonarr, SABnzbd, Jellyfin | 36 | 84,273 bytes | 21,100 tokens |
+| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 42 | 104,527 bytes | 26,100 tokens |
 
 Four limits hold it there, each one asserted in `test/app.test.ts`:
 
@@ -1233,7 +1233,7 @@ used by `add_media` and `update_media`.
 
 | [mcp-arr](https://github.com/aplaceforallmystuff/mcp-arr) operation | `trash.action` | Other fields inside `trash` |
 | --- | --- | --- |
-| `trash_list_profiles` | `profiles` | Optional `query` searches names, descriptions, filenames and ids. Optional `limit` and `offset` |
+| `trash_list_profiles` | `profiles` | Optional `query` searches names, descriptions, filenames and ids. Optional `include_hidden`, `limit` and `offset` |
 | `trash_get_profile` | `profile` | `profile` takes a returned guide id, exact name or filename without `.json` |
 | `trash_list_custom_formats` | `formats` | Optional `category`, `limit` and `offset` |
 | `trash_get_naming` | `naming` | Optional `media_server` |
@@ -1243,8 +1243,14 @@ used by `add_media` and `update_media`.
 
 For example, search for movie profiles with
 `{"trash":{"app":"radarr","action":"profiles","query":"remux"}}`.
-Copy an `items[].id` into `trash.profile` to open that result. Search skips
-profiles the guides mark private. Profile details include the quality groups,
+By default, lists and searches skip profiles marked `visible: "private"` in
+the public guide catalog. Set `include_hidden` to `true` to include them,
+for example when searching for French Sonarr profiles with
+`{"trash":{"app":"sonarr","action":"profiles","query":"French","include_hidden":true}}`.
+
+Copy an `items[].id` into `trash.profile` and set `trash.action` to `profile`.
+Direct lookup works for hidden profiles too. Only `profiles` accepts
+`include_hidden`. Profile details include the quality groups,
 cutoff, upgrade settings and base custom formats. The profile's score set
 takes precedence over each format's default. A missing score is `null`.
 Zero is an explicit score.
