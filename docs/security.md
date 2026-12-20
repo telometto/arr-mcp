@@ -161,8 +161,13 @@ block.
 
 ### Public TRaSH Guides requests
 
-Only an explicit `trash` request to `get_instance_options` reads the public
-TRaSH-Guides/Guides repository. GitHub sees the requesting IP and the
+By default, an explicit `trash` request to `get_instance_options` can read the
+public TRaSH-Guides/Guides repository, even with a read-only token or no
+configured services. Set [`ARR_MCP_TRASH_GUIDES=false`](configuration.md#environment-variables)
+to refuse all guide requests over HTTP and stdio before contacting GitHub
+or reading a local instance for a comparison.
+
+When guides are enabled, GitHub sees the requesting IP and the
 catalog paths. The files requested for a profile can reveal which public
 profile you selected. Searches and comparisons run locally. The reader sends no
 service keys, instance settings or search terms. It uses HTTPS GET on
@@ -237,12 +242,13 @@ unrestricted-shell instances above.
 **What arr-mcp does.** There is no shell tool, no `exec`, and no
 `child_process` import anywhere in `src/`.
 
-Outbound requests all go through one HTTP client against a base URL the operator
-configured. Paths are **prefixed, not resolved** (`src/core/http.ts`), so an
+Requests to configured services go through one HTTP client against a base URL
+the operator configured. Paths are **prefixed, not resolved** (`src/core/http.ts`), so an
 adapter path cannot escape a service's URL base. Configured URLs must be
-`http://` or `https://`, validated at startup. No tool accepts a URL or a
-hostname as an argument, so no model-controlled string decides a network
-destination.
+`http://` or `https://`, validated at startup.
+[Public TRaSH Guides requests](#public-trash-guides-requests) use a separate
+client with fixed GitHub destinations. No tool accepts a URL or a hostname
+as an argument.
 
 The one path-shaped argument is `add_media`'s `root_folder`, and it is a
 **selection, not a value**: the string is matched against the root folders that
