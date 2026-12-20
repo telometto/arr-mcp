@@ -8,6 +8,7 @@ export const TrashInput = z.strictObject({
     app: z.enum(['radarr', 'sonarr']),
     action: z.enum(['profiles', 'profile', 'naming', 'formats', 'sizes', 'compare_naming', 'compare_profile']),
     query: z.string().optional(),
+    include_hidden: z.boolean().optional(),
     profile: z.string().min(1).optional(),
     profile_id: z.int().min(1).optional(),
     type: z.string().optional(),
@@ -20,7 +21,7 @@ export const TrashInput = z.strictObject({
 
 type Request = z.infer<typeof TrashInput>;
 const filters: Record<Request['action'], (keyof Request)[]> = {
-    profiles: ['query', 'limit', 'offset'],
+    profiles: ['query', 'include_hidden', 'limit', 'offset'],
     formats: ['category', 'limit', 'offset'],
     sizes: ['type', 'limit', 'offset'],
     profile: ['profile'],
@@ -120,7 +121,7 @@ export async function readGuide(
                 return `${row.type} (${row.unit}) ${sizes.join(' | ')}`;
             });
         case 'profiles':
-            return page(await guides.profiles(app, input.query), p => `${p.name} (${p.id})`);
+            return page(await guides.profiles(app, input.query, input.include_hidden), p => `${p.name} (${p.id})`);
         case 'compare_profile': {
             if (!input.profile || !input.profile_id) throw new Error('Pass the guide profile and the local profile_id.');
             const adapter = selected();
