@@ -89,15 +89,10 @@ export class TtlCache {
     }
 
     /**
-     * The seam for write-invalidation. Still nothing in production code
-     * calls it (only `test/cache.test.ts` exercises it
-     * directly): `LibraryLoader` needed "do not cache a degraded load," but
-     * implemented it via `get`'s `ttlFor` predicate instead of a
-     * follow-up call here, specifically to reuse the identity check that
-     * guards against deleting a fresher entry out from under a concurrent
-     * caller; a plain `invalidate()` call has no way to make that check.
-     * Write-invalidation ended up going through `LibraryLoader.invalidate`,
-     * which clears the whole cache, so nothing in production calls this.
+     * Removes the current entry unconditionally. Callers acting on an earlier
+     * read must first check that it still owns the key. TrashGuides checks
+     * the catalog generation before evicting a stale listing. For decisions
+     * made as a load finishes, use get's identity-checked ttlFor instead.
      */
     invalidate(key: string): void {
         this.#entries.delete(key);
