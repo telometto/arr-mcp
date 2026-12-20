@@ -1277,11 +1277,20 @@ Only comparisons read a configured instance. With several, pass `instance`
 outside `trash`, as in
 `{"instance":"4k","trash":{"app":"sonarr","action":"compare_naming","media_server":"plex"}}`.
 Each difference shows the current and recommended values. Profile checks
-compare enabled qualities and group membership, cutoff, upgrade settings,
-language where supplied and format scores. They match local formats by
-name. Extra nonzero scores are for review since optional groups may account
-for them. `unscored` lists formats without a published score. Quality order
-and the rules inside a format are outside this comparison.
+compare enabled qualities, group membership, cutoff, upgrade settings,
+language where supplied and format scores. A `qualityOrder` difference
+lists the qualities enabled in both profiles, highest priority first.
+Qualities in the same group share a priority.
+
+`compare_profile` checks the base formats and required members of default
+groups that list the guide profile's id. It matches local formats by name.
+Check `conditional` for recommendations that depend on your setup or
+preferences. For example, a missing HDR score appears here so you can check
+whether your equipment supports HDR. This list also includes the single
+Radarr instance choice and optional members marked as defaults. Other
+optional formats are never requested as additions. Extra nonzero scores
+are for review. `unscored` lists formats without a published score.
+The comparison does not inspect the rules inside a format.
 
 Nothing is applied. If Profilarr manages the profile, review changes there.
 Use `get_profile_issues` for local score checks and Profilarr drift.
@@ -1294,6 +1303,10 @@ case, match the case exactly or use the id returned by `profiles`.
 An id, a filename that looks like an id (32 hexadecimal digits), a
 display name or a duplicate check can require reading all profiles.
 
+Only `compare_profile` reads the full set of custom format groups.
+`profile` uses the base formats alone. `compare_naming` reads only
+the naming file from the guides.
+
 For scores, arr-mcp reuses files it has already matched by id. For other
 formats, it tries filenames based on the format names and checks the ids.
 It searches the remaining files only if needed. Once it finds every required
@@ -1302,7 +1315,7 @@ id, it drops queued downloads unless another caller needs them.
 Each listing and its files can be reused for up to one hour from the
 listing request. Reading a file later doesn't extend that window.
 When a profile or format listing expires or a failed read drops it,
-arr-mcp also drops the paired listing for that app. The next lookup
+arr-mcp also drops the paired listing and its cached groups. The next lookup
 loads each directory as needed, even if all format ids still match.
 
 Before scoring a profile with a new pair of listings, arr-mcp checks
@@ -1311,13 +1324,13 @@ listing requests overlapped, it checks both. Concurrent lookups share
 these checks. If a filename or Git blob id changed, the lookup retries
 with two fresh listings and checks the new pair too.
 
-Before using a profile or custom format, arr-mcp checks its bytes against
+Before using a profile, format or group, arr-mcp checks its bytes against
 the Git blob id in the directory listing. If a file changed, a list action
 retries once with a fresh listing. A profile lookup uses its one retry to
 refresh both listings. A profile can switch score sets even when it uses
 the same format ids. A second mismatch returns an upstream error.
 
-If a format id is missing, the same one-retry limit applies. The retry
+If a profile or group references a missing format id, the same one-retry limit applies. The retry
 refreshes both listings and their files, even when only one download
 failed. This keeps an earlier score from carrying over to a new profile.
 
