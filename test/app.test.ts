@@ -490,6 +490,19 @@ describe('the advertised tool surface', () => {
         expect(description).not.toMatch(/Grimmory|lock_fields|series number/);
     });
 
+    it('keeps standalone TRaSH lookups on an unrelated stack with hide_unusable', async () => {
+        const cfg = ConfigSchema.parse({
+            auth: { bearer_token: TOKEN, password_hash: PASSWORD_HASH },
+            services: { sabnzbd: { url: 'http://192.0.2.10:8080', api_key: 'k' } },
+            tools: { hide_unusable: true }
+        });
+        const tools = await listToolsOf(appWith(cfg));
+        expect(tools.find(t => t.name === 'get_instance_options')).toMatchObject({
+            annotations: { readOnlyHint: true },
+            inputSchema: { properties: { trash: { properties: { app: { enum: ['radarr', 'sonarr'] } } } } }
+        });
+    });
+
     it('gives every write tool a TOOL_SERVICES entry', () => {
         expect(WRITES.filter(n => TOOL_SERVICES[n] === undefined)).toEqual([]);
     });
