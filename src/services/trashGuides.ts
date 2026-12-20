@@ -1,0 +1,264 @@
+import { compareProfile, type LocalProfile } from './trashProfile.ts';
+import type { NamingFormats } from './types.ts';
+import * as z from 'zod/v4';
+import { TtlCache, type Clock } from '../core/cache.ts';
+import { ServiceError } from '../core/errors.ts';
+import { mapLimit } from '../core/gather.ts';
+import { fencer } from '../core/fence.ts';
+
+type GuideApp = 'radarr' | 'sonarr';
+export const MediaServer = z.enum(['standard', 'plex', 'emby', 'jellyfin']);
+const raw = 'https://raw.githubusercontent.com/TRaSH-Guides/Guides/master/docs/json';
+const ttl = 60 * 60 * 1000;
+const fence = fencer('trash');
+const text = z.string().min(1).max(2000);
+const options = z.record(z.string(), text);
+const movies = z.object({ folder: options, file: options });
+const episodes = z.object({ default: text }).catchall(text);
+const series = z.object({
+    series: options, season: episodes,
+    episodes: z.object({ standard: episodes, daily: episodes, anime: episodes })
+});
+
+const api = 'https://api.github.com/repos/TRaSH-Guides/Guides/contents/docs/json';
+const directory = z.array(z.object({
+    type: z.literal('file'),
+    name: z.string().regex(/^[a-z0-9_-]{1,120}\.json$/i)
+})).min(1).max(500);
+const id = z.string().regex(/^[a-f0-9]{32}$/i).toLowerCase();
+const profile = z.object({
+    trash_id: id, name: text, trash_description: text.optional(), visible: text.optional(),
+    trash_score_set: text.optional(), upgradeAllowed: z.boolean(), cutoff: text,
+    minFormatScore: z.int(), cutoffFormatScore: z.int(), minUpgradeFormatScore: z.int(),
+    language: text.optional(),
+    items: z.array(z.object({ name: text, allowed: z.boolean(), items: z.array(text).optional() })).min(1),
+    formatItems: z.record(text, id)
+});
+const format = z.object({
+    trash_id: id, name: text, trash_scores: z.record(text, z.int()).optional()
+});
+
+const size = z.object({
+    trash_id: id,
+    type: z.enum(['movie', 'series', 'anime', 'sqp-streaming', 'sqp-uhd']),
+    qualities: z.array(z.object({
+        quality: text, min: z.number().nonnegative(), preferred: z.number().nonnegative(), max: z.number().nonnegative()
+    })).min(1)
+});
+
+// Guides publishes names, not categories. One name can match several filters.
+const categories = {
+    hdr: /hdr|\bdv\b|dolby vision/i,
+    audio: /atmos|dts|truehd|audio|surround|sound|stereo|mono|aac|flac|\b(dd|pcm|opus|mp3)\b/i,
+    resolution: /(?:480|720|1080|2160)p|4k/i,
+    source: /bluray|web|remux|hdtv|dvd|cam|telesync|br-disk/i,
+    streaming: /streaming|^(amzn|nf|netflix|dsnp|disney|atvp?|apple|hmax|hbo|max|hulu|pcok|peacock|pmtp|cr|hidive)$/i,
+    anime: /anime/i,
+    unwanted: /\blq\b|x265.*hdtv|extras|3d|upscale|bad dual|obfuscated/i,
+    release: /repack|proper|scene|p2p/i,
+    language: /french|german|dutch|multi|language|dual audio|vostfr|^fr |^v[ofq]/i
+};
+
+function summary(p: z.infer<typeof profile>) {
+    return {
+        id: p.trash_id, name: fence(p.name, 'profile'),
+        description: fence(p.trash_description?.replaceAll('<br>', '\n') ?? '', 'description')
+    };
+}
+
+function invalid(): never {
+    throw new ServiceError('UpstreamError', 'TRaSH Guides', 'GitHub returned invalid guide data.');
+}
+
+function parse<T>(schema: z.ZodType<T>, data: unknown): T {
+    const result = schema.safeParse(data);
+    return result.success ? result.data : invalid();
+}
+
+/** Public requests never go through ServiceHttp, which authenticates to a local instance. */
+export class TrashGuides {
+    readonly #fetch: typeof fetch;
+    readonly #cache: TtlCache;
+
+    constructor(fetchImpl: typeof fetch = fetch, clock: Clock = Date.now) {
+        this.#fetch = fetchImpl;
+        this.#cache = new TtlCache(clock);
+    }
+
+    async #read(url: string, deadline?: AbortSignal): Promise<unknown> {
+        const timeout = AbortSignal.timeout(10_000);
+        const signal = deadline ? AbortSignal.any([deadline, timeout]) : timeout;
+        try {
+            const response = await this.#fetch(url, { method: 'GET', redirect: 'error', credentials: 'omit', signal });
+            if (!response.ok) {
+                await response.body?.cancel();
+                const { status } = response;
+                const kind = status === 429 || status === 403 ? 'RateLimited' : status === 404 ? 'NotFound' : 'UpstreamError';
+                throw new ServiceError(kind, 'TRaSH Guides', `GitHub returned HTTP ${status}.`, { status });
+            }
+            if (!response.body) invalid();
+            const reader: ReadableStreamDefaultReader<Uint8Array> = response.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let bytes = 0;
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                bytes += value.length;
+                if (bytes > 1024 * 1024) {
+                    await reader.cancel();
+                    invalid();
+                }
+                chunks.push(value);
+            }
+            return JSON.parse(Buffer.concat(chunks).toString());
+        } catch (err) {
+            if (err instanceof ServiceError) throw err;
+            if (err instanceof SyntaxError) invalid();
+            throw new ServiceError(signal.aborted ? 'Timeout' : 'Unreachable', 'TRaSH Guides', 'Could not read GitHub.');
+        }
+    }
+
+    // Cache only whole validated collections. Caller-supplied names never enter URLs or cache keys.
+    #collection<T extends { trash_id: string }>(app: GuideApp, folder: 'quality-profiles' | 'cf' | 'quality-size', schema: z.ZodType<T>) {
+        const path = `${app}/${folder}`;
+        return this.#cache.get(path, ttl, async () => {
+            const stop = new AbortController();
+            const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(45_000)]);
+            try {
+                const files = parse(directory, await this.#read(`${api}/${path}?ref=master`, deadline));
+                const rows = await mapLimit(files, 6, async ({ name }) => {
+                    const data = await this.#read(`${raw}/${path}/${name}`, deadline);
+                    return { slug: name.slice(0, -5), data: parse(schema, data) };
+                });
+                if (new Set(rows.map(r => r.data.trash_id)).size !== rows.length) invalid();
+                return rows;
+            } finally {
+                stop.abort();
+            }
+        });
+    }
+
+    async formats(app: GuideApp, category?: string) {
+        const filter = category?.toLowerCase();
+        if (filter !== undefined && filter !== 'other' && !Object.hasOwn(categories, filter)) {
+            throw new Error(`Choose a category from ${Object.keys(categories).join(', ')}, other.`);
+        }
+        const rows = await this.#collection(app, 'cf', format);
+        return rows.flatMap(({ data }) => {
+            const matches = Object.entries(categories).filter(([, pattern]) => pattern.test(data.name)).map(([key]) => key);
+            if (matches.length === 0) matches.push('other');
+            if (filter && !matches.includes(filter)) return [];
+            return [{
+                id: data.trash_id, name: fence(data.name, 'format'),
+                categories: matches, defaultScore: data.trash_scores?.default ?? null
+            }];
+        });
+    }
+
+    async sizes(app: GuideApp, type?: string) {
+        const rows = await this.#collection(app, 'quality-size', size);
+        const found = rows.filter(({ data }) => type === undefined || data.type === type.toLowerCase());
+        if (!found.length) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown size type. Omit type to list them.');
+        return found.map(({ data }) => ({
+            type: data.type, unit: 'MB/min',
+            qualities: data.qualities.map(q => ({
+                quality: fence(q.quality, 'quality'), min: q.min,
+                preferred: q.preferred === 1999 ? 'unlimited' : q.preferred,
+                max: q.max === 2000 ? 'unlimited' : q.max
+            }))
+        }));
+    }
+
+    async profiles(app: GuideApp, query = '') {
+        const rows = await this.#collection(app, 'quality-profiles', profile);
+        const search = query.trim().toLowerCase();
+        return rows.filter(({ slug, data }) =>
+            data.visible !== 'private' && [slug, data.name, data.trash_description, data.trash_id]
+                .some(value => value?.toLowerCase().includes(search))
+        ).map(({ data }) => summary(data));
+    }
+
+    async profile(app: GuideApp, key: string, local?: LocalProfile) {
+        const profiles = await this.#collection(app, 'quality-profiles', profile);
+        const wanted = key.trim().toLowerCase();
+        const p = profiles.find(row => row.data.trash_id === wanted)?.data ??
+            profiles.find(row => row.slug === wanted || row.data.name.toLowerCase() === wanted)?.data;
+        if (!p) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown profile. Use the id from profiles.');
+        const formats = await this.#collection(app, 'cf', format);
+        const byId = new Map(formats.map(({ data }) => [data.trash_id, data]));
+        const set = p.trash_score_set ?? 'default';
+        const scored = Object.entries(p.formatItems).map(([name, id]) => {
+            const cf = byId.get(id) ?? invalid();
+            const scores = cf.trash_scores;
+            const score = scores && Object.hasOwn(scores, set) ? scores[set] : scores?.default;
+            return { id, name, score: score ?? null };
+        });
+        if (local) return { ...summary(p), ...compareProfile(local, p, scored) };
+        return {
+            ...summary(p),
+            upgradeAllowed: p.upgradeAllowed, cutoff: fence(p.cutoff, 'quality'),
+            minFormatScore: p.minFormatScore, cutoffFormatScore: p.cutoffFormatScore,
+            minUpgradeFormatScore: p.minUpgradeFormatScore,
+            language: p.language && fence(p.language, 'language'),
+            scoreSet: fence(set, 'scoreSet'),
+            qualities: p.items.map(q => ({
+                name: fence(q.name, 'quality'), allowed: q.allowed,
+                items: q.items?.map(item => fence(item, 'quality'))
+            })),
+            customFormats: scored.map(f => ({ ...f, name: fence(f.name, 'format') }))
+        };
+    }
+
+    async naming(app: GuideApp, server: z.infer<typeof MediaServer>, local?: NamingFormats) {
+        const { templates, folder, file } = await this.#templates(app, server);
+        const recommended: Record<string, string> = {};
+        const differences = [];
+        for (const [field, template] of Object.entries(templates)) {
+            const value = fence(template, 'naming');
+            recommended[field] = value;
+            if (local && !local[field]?.matches(template)) {
+                differences.push({ field, current: local[field]?.display, recommended: value });
+            }
+        }
+        return {
+            media_server: server,
+            recommended,
+            ...(local ? { differences } : {
+                allFolderOptions: Object.keys(folder).map(key => fence(key, 'option')),
+                allFileOptions: Object.keys(file).map(key => fence(key, 'option'))
+            })
+        };
+    }
+
+    async #templates(app: GuideApp, server: z.infer<typeof MediaServer>) {
+        const url = `${raw}/${app}/naming/${app}-naming.json`;
+        const name = (value: string | undefined) => {
+            if (value !== undefined) return value;
+            this.#cache.invalidate(url);
+            return invalid();
+        };
+        if (app === 'radarr') {
+            const { folder, file } = await this.#cache.get(url, ttl, async () => parse(movies, await this.#read(url)));
+            const key = server === 'standard' ? 'default' : `${server}-imdb`;
+            return {
+                folder, file,
+                templates: {
+                    movieFolderFormat: name(folder[key]),
+                    standardMovieFormat: name(file[server === 'standard' ? 'standard' : key])
+                }
+            };
+        }
+        const data = await this.#cache.get(url, ttl, async () => parse(series, await this.#read(url)));
+        const key = server === 'standard' ? 'default' : server === 'jellyfin' ? 'jellyfin-tvdb' : `${server}-imdb`;
+        return {
+            folder: data.series, file: data.episodes.standard,
+            templates: {
+                seriesFolderFormat: name(data.series[key]),
+                seasonFolderFormat: name(data.season.default),
+                standardEpisodeFormat: name(data.episodes.standard.default),
+                dailyEpisodeFormat: name(data.episodes.daily.default),
+                animeEpisodeFormat: name(data.episodes.anime.default)
+            }
+        };
+    }
+}
