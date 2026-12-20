@@ -620,6 +620,7 @@ const ENDPOINTS: Record<ServiceId, Endpoint[]> = {
         // qualityprofile-put*.json) were recorded against a throwaway copy by
         // hand, since this script only reads.
         { name: 'qualityprofile', path: '/api/v3/qualityprofile' },
+        { name: 'naming', path: '/api/v3/config/naming' },
         // `unmappedFolders` rides along on this response and is what
         // `get_stack_health` reports about folders the instance maps to no item.
         { name: 'rootfolder', path: '/api/v3/rootfolder' }
@@ -643,6 +644,7 @@ const ENDPOINTS: Record<ServiceId, Endpoint[]> = {
         // The profile list `fix_profile` and `get_profile_issues` read. No PUT
         // is recorded for Sonarr: this script only reads.
         { name: 'qualityprofile', path: '/api/v3/qualityprofile' },
+        { name: 'naming', path: '/api/v3/config/naming' },
         { name: 'series', path: '/api/v3/series' },
         {
             name: 'episode',
