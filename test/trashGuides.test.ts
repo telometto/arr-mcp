@@ -2343,13 +2343,37 @@ describe('guide request isolation', () => {
         expect((await call(input)).items).toHaveLength(1);
     });
 
+    it('lists valid arguments for the selected action before reading either source', async () => {
+        const guide = vi.fn<typeof fetch>();
+        const local = vi.fn<typeof fetch>();
+        const call = client(guide, [new RadarrAdapter(config, local)]);
+        await expect(call({ app: 'radarr', action: 'profiles', category: 'audio' })).rejects.toThrow(
+            /profiles.*category.*app, action.*optional.*query, include_hidden, limit, offset/i
+        );
+        await expect(call({ app: 'radarr', action: 'compare_naming', player: 'plex' })).rejects.toThrow(
+            /player.*compare_naming.*app, action.*optional.*media_server/i
+        );
+        await expect(call({ app: 'radarr', action: 'formats' }, { instance: 'hd' })).rejects.toThrow(
+            /instance.*formats.*category, limit, offset/i
+        );
+        await expect(call({ app: 'radarr', action: 'profile' })).rejects.toThrow(
+            /required.*profile: app, action, profile\./i
+        );
+        for (const selection of [{ profile: 'hd' }, { profile_id: 1 }]) {
+            await expect(call({ app: 'radarr', action: 'compare_profile', ...selection })).rejects.toThrow(
+                /required.*compare_profile: app, action, profile, profile_id\./i
+            );
+        }
+        expect(guide).not.toHaveBeenCalled();
+        expect(local).not.toHaveBeenCalled();
+    });
+
     it('refuses missing instances and misplaced filters before fetching', async () => {
         const guide = catalog();
         const call = client(guide);
         const app = 'radarr';
         await expect(call({ app, action: 'compare_profile', profile_id: 1, profile: 'hd' })).rejects.toThrow(/not configured/);
         await expect(call({ app, action: 'compare_naming' })).rejects.toThrow(/not configured/);
-        await expect(call({ app, action: 'profiles', category: 'audio' })).rejects.toThrow(/category/);
         await expect(call({ app, action: 'profile', profile: 'hd', include_hidden: true })).rejects.toThrow(/include_hidden/);
         await expect(call({ app, action: 'profile', profile: 'hd', limit: 1 })).rejects.toThrow(/limit/);
         await expect(call({ app, action: 'naming', offset: 0 })).rejects.toThrow(/offset/);
