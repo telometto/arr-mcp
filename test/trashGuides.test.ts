@@ -14,7 +14,7 @@ import { Runtime } from '../src/core/runtime.ts';
 import { TrashGuides, type ScanDeadline } from '../src/services/trashGuides.ts';
 import type { ServiceAdapter } from '../src/services/types.ts';
 import { rpcPayload } from '../scripts/lib/rpc.ts';
-import { jsonResponse } from './helpers/serve.ts';
+import { jsonResponse, serving } from './helpers/serve.ts';
 
 const token = 'a'.repeat(64);
 const raw = 'https://raw.githubusercontent.com/TRaSH-Guides/Guides/master/docs/json';
@@ -330,6 +330,23 @@ const config = {
     url: 'http://192.0.2.20:7878', api_key: 'local-key', timeout_ms: 5000,
     permissions: { safe_write: false, destructive: false }
 };
+
+it.each(['radarr', 'sonarr'] as const)('%s reads and fences each recorded naming template', async app => {
+    const Adapter = app === 'radarr' ? RadarrAdapter : SonarrAdapter;
+    const recorded = JSON.parse(readFileSync(new URL(`./fixtures/${app}/naming.json`, import.meta.url), 'utf8')) as Record<string, string>;
+    const adapter = new Adapter(config, serving({ '/api/v3/config/naming': recorded }));
+    const formats = await adapter.readNaming();
+    const fields = app === 'radarr'
+        ? ['movieFolderFormat', 'standardMovieFormat']
+        : ['seriesFolderFormat', 'seasonFolderFormat', 'standardEpisodeFormat', 'dailyEpisodeFormat', 'animeEpisodeFormat'];
+    for (const field of fields) {
+        const template = recorded[field]!;
+        const format = formats[field]!;
+        expect(format.display).toBe(`<<untrusted:${app}.${field}>>${template}<</>>`);
+        expect(format.matches(template)).toBe(true);
+        expect(format.matches(template + ' extra')).toBe(false);
+    }
+});
 
 it.each(['radarr', 'sonarr'] as const)('trash_compare_naming reads only the selected %s and reports differences', async app => {
     const Adapter = app === 'radarr' ? RadarrAdapter : SonarrAdapter;
