@@ -11,7 +11,7 @@ export const TOOL_DOCS: Readonly<Record<string, string>> = {
         'Without `trash`, list local quality profiles with ids, root folders with free space and unmappedFolders, and tags. Filter by service or instance. Failed reads appear in degraded. ' +
         'For TRaSH Guides pass `trash` with `app` (radarr or sonarr) and `action`. Only comparisons need a configured instance. ' +
         'For profile and compare_profile, pass the guide id, exact name or filename in `trash.profile`. A filename without .json can save requests. Guide ids take precedence over filenames. ID-like names and duplicate checks may need a full scan. ' +
-        'Use `profiles` with optional `query`. If ambiguous, pass the id it returns for the intended profile. ' +
+        'Use `profiles` with optional `query`. Set `trash.include_hidden` to true to include public guide entries marked private. To open a result, pass its id in `trash.profile`. ' +
         'Use formats with optional category (hdr, audio, resolution, source, streaming, anime, unwanted, release, language or other). ' +
         'Use sizes with optional type, or naming with media_server (standard, plex, emby or jellyfin). ' +
         'For profiles, formats and sizes, set limit (1 to 500, default 50) and offset (default 0) inside trash. If offset + returned < total, use that sum as the next offset. The last page can still have truncated set to true. ' +
