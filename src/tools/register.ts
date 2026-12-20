@@ -1,3 +1,4 @@
+import { TrashGuides } from '../services/trashGuides.ts';
 import { listInstances } from '../config/instances.ts';
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { Config } from '../config/schema.ts';
@@ -76,6 +77,8 @@ const tracearrOf = (adapters: readonly ServiceAdapter[]): TracearrAdapter | unde
  * per request would refetch it on every tool call.
  */
 export type ToolContext = {
+    /** Public guide data and in-flight reads are shared across request-scoped MCP servers. */
+    guides: TrashGuides;
     adapters: readonly ServiceAdapter[];
     /** The primary media server's identity; `mediaServers.primary?.identity`. */
     mediaServerIdentity: IdentityResolver | undefined;
@@ -155,6 +158,7 @@ export function buildToolContext(
 
     return {
         adapters,
+        guides: new TrashGuides(),
         dataset,
         household,
         instances: listInstances(config),
@@ -201,7 +205,7 @@ export function registerAllTools(server: McpServer, context: ToolContext): void 
     };
     registerDiagnose(server, diagnoseDeps);
     registerStackHealth(server, adapters, instances, primary);
-    registerGetInstanceOptions(server, adapters);
+    registerGetInstanceOptions(server, adapters, context.guides);
     registerGetIndexers(server, adapters.filter(hasIndexers));
     registerGetSubtitles(server, adapters.filter(hasSubtitles));
     registerGetQueue(server, adapters);
