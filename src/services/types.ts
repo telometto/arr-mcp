@@ -285,8 +285,23 @@ export const hasProfileDiagnostics = (a: ServiceAdapter): a is ServiceAdapter & 
 /** A quality profile exactly as the *arr sends it. `fix_profile` sends it back with one field changed, so nothing else may be dropped. */
 export type ArrQualityProfileRecord = { id: number; name: string; minFormatScore: number } & Record<string, unknown>;
 
-export interface ProfileFixCapable {
+export type NamingFormats = Record<string, { display: string; matches: (template: string) => boolean }>;
+
+export interface NamingCapable {
+    readNaming(): Promise<NamingFormats>;
+}
+
+export const hasNaming = (a: ServiceAdapter): a is ServiceAdapter & NamingCapable =>
+    typeof (a as Partial<NamingCapable>).readNaming === 'function';
+
+interface ProfileReadCapable {
     readQualityProfile(id: number): Promise<ArrQualityProfileRecord>;
+}
+
+export const hasProfileRead = (a: ServiceAdapter): a is ServiceAdapter & ProfileReadCapable =>
+    typeof (a as Partial<ProfileReadCapable>).readQualityProfile === 'function';
+
+export interface ProfileFixCapable extends ProfileReadCapable {
     updateQualityProfile(profile: ArrQualityProfileRecord): Promise<void>;
 }
 
