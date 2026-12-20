@@ -1256,9 +1256,14 @@ If `offset + returned < total`, use that sum as the next `offset`. Otherwise
 stop. A page with 42 of 242 matches at offset 200 is the last page, even
 though `truncated` is true because it omits the first 200 matches.
 
-- `formats` infers categories from names. Categories can overlap. Choose
-  `hdr`, `audio`, `resolution`, `source`, `streaming`, `anime`, `unwanted`,
-  `release`, `language` or `other`.
+- `formats` uses the selected app's `cf-groups/streaming-services-*.json`
+  files to assign the `streaming` category, even without a filter. A
+  format appears once even if several groups list its id. If a member
+  is missing, the reader refreshes both catalogs once before reporting
+  an upstream error. The other categories come from the format name and
+  can overlap with `streaming` or each other. Choose `hdr`, `audio`,
+  `resolution`, `source`, `anime`, `unwanted`, `release` or `language`.
+  Use `other` for formats that match no category.
 - `sizes` reports MB/min. Both apps offer `anime`. Radarr also offers `movie`,
   `sqp-streaming` and `sqp-uhd`, and Sonarr offers `series`. Omit `type` for all.
   A `max` of 1000 in Sonarr or 2000 in Radarr appears as `"unlimited"`.
