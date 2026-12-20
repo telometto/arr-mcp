@@ -42,6 +42,9 @@ const profile = z.object({
 const format = z.object({
     trash_id: id, name: text, trash_scores: z.record(text, z.int()).optional()
 });
+const formatGroup = z.object({
+    trash_id: id, custom_formats: z.array(z.object({ trash_id: id })).min(1)
+});
 
 const size = z.object({
     trash_id: id,
@@ -51,18 +54,18 @@ const size = z.object({
     })).min(1)
 });
 
-// Guides publishes names, not categories. One name can match several filters.
-const categories = {
+// Streaming comes from guide groups. Other filters can match the same name.
+const nameCategories = {
     hdr: /hdr|\bdv\b|dolby vision/i,
     audio: /atmos|dts|truehd|audio|surround|sound|stereo|mono|aac|flac|\b(dd|pcm|opus|mp3)\b/i,
     resolution: /(?:480|720|1080|2160)p|4k/i,
     source: /bluray|web|remux|hdtv|dvd|cam|telesync|br-disk/i,
-    streaming: /streaming|^(amzn|nf|netflix|dsnp|disney|atvp?|apple|hmax|hbo|max|hulu|pcok|peacock|pmtp|cr|hidive)$/i,
     anime: /anime/i,
     unwanted: /\blq\b|x265.*hdtv|extras|3d|upscale|bad dual|obfuscated/i,
     release: /repack|proper|scene|p2p/i,
     language: /french|german|dutch|multi|language|dual audio|vostfr|^fr |^v[ofq]/i
 };
+const categories = [...Object.keys(nameCategories), 'streaming', 'other'];
 
 function profileFilename(files: GuideFile[], key: string) {
     const wanted = key.toLowerCase();
@@ -93,7 +96,7 @@ type ListedBlob = { sha: string; folder: GuideFolder };
 
 class GuideChanged extends ServiceError {
     constructor(folder: GuideFolder) {
-        const file = folder === 'cf' ? 'custom format' : 'profile';
+        const file = folder === 'cf-groups' ? 'custom format group' : folder === 'cf' ? 'custom format' : 'profile';
         super('UpstreamError', 'TRaSH Guides', `A ${file} changed since GitHub listed it.`);
     }
 }
@@ -143,8 +146,8 @@ async function rateLimited(response: Response): Promise<boolean> {
 
 const parallel = 6;
 const maxFormatFailures = 6;
-type GuideFolder = 'quality-profiles' | 'cf' | 'quality-size';
-type Listing = { path: string; loaded: boolean; peer?: Listing; checked?: Promise<void> };
+type GuideFolder = 'quality-profiles' | 'cf' | 'quality-size' | 'cf-groups';
+type Listing = { path: string; loaded: boolean; peer?: Listing; groups?: Listing; checked?: Promise<void> };
 export type ScanDeadline = (purpose: 'list' | 'lookup', folder: GuideFolder) => AbortSignal;
 
 function timedOut() {
@@ -498,10 +501,8 @@ export class TrashGuides {
         if (this.#latest.get(listing.path) !== listing) return;
         this.#latest.delete(listing.path);
         this.#cache.invalidate(listing.path);
-        const { peer } = listing;
-        if (!peer || this.#latest.get(peer.path) !== peer) return;
-        this.#latest.delete(peer.path);
-        this.#cache.invalidate(peer.path);
+        if (listing.peer) this.#retire(listing.peer);
+        if (listing.groups) this.#retire(listing.groups);
     }
 
     #startListing(app: GuideApp, folder: GuideFolder, path: string) {
@@ -509,7 +510,10 @@ export class TrashGuides {
         if (expired) this.#retire(expired);
         const listing: Listing = { path, loaded: false };
         this.#latest.set(path, listing);
-        if (folder !== 'quality-size') {
+        if (folder === 'cf-groups') {
+            const formats = this.#latest.get(`${app}/cf`);
+            if (formats) formats.groups = listing;
+        } else if (folder !== 'quality-size') {
             const other = folder === 'cf' ? 'quality-profiles' : 'cf';
             const peer = this.#latest.get(`${app}/${other}`);
             if (peer) {
@@ -610,15 +614,37 @@ export class TrashGuides {
         });
     }
 
+    #groups(app: GuideApp, formats: Listing) {
+        // A concurrent refresh may have replaced the formats while we read them.
+        if (this.#latest.get(formats.path) !== formats) throw new GuideChanged('cf');
+        return this.#collection(app, 'cf-groups', formatGroup);
+    }
+
     async formats(app: GuideApp, category?: string) {
         const filter = category?.toLowerCase();
-        if (filter !== undefined && filter !== 'other' && !Object.hasOwn(categories, filter)) {
-            throw new Error(`Choose a category from ${Object.keys(categories).join(', ')}, other.`);
+        if (filter !== undefined && !categories.includes(filter)) {
+            throw new Error(`Choose a category from ${categories.join(', ')}.`);
         }
-        const list = async () => (await this.#collection(app, 'cf', format)).list();
-        const { rows } = await list().catch(retryChanged) ?? await list();
+        const list = async (retry: boolean) => {
+            const formats = await this.#collection(app, 'cf', format);
+            const { rows } = await formats.list();
+            const groups = await this.#groups(app, formats.listing);
+            const selected = groups.files.filter(file => file.name.startsWith('streaming-services-'));
+            const members = await groups.read(selected, this.#scanDeadline('list', 'cf-groups'));
+            const streaming = new Set(members.rows.flatMap(({ data }) => data.custom_formats.map(cf => cf.trash_id)));
+            // A new group can reference a format published after the cached listing.
+            // Retry once before claiming the filtered page is complete.
+            if ([...streaming].some(id => !formats.resolved.has(id))) {
+                formats.invalidate();
+                if (retry) throw new ServiceError('UpstreamError', 'TRaSH Guides', 'A streaming group references a missing custom format.');
+                throw new GuideChanged('cf');
+            }
+            return { rows, streaming };
+        };
+        const { rows, streaming } = await list(false).catch(retryChanged) ?? await list(true);
         return rows.flatMap(({ data }) => {
-            const matches = Object.entries(categories).filter(([, pattern]) => pattern.test(data.name)).map(([key]) => key);
+            const matches = Object.entries(nameCategories).filter(([, pattern]) => pattern.test(data.name)).map(([key]) => key);
+            if (streaming.has(data.trash_id)) matches.push('streaming');
             if (matches.length === 0) matches.push('other');
             if (filter && !matches.includes(filter)) return [];
             return [{
