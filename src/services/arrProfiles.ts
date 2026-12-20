@@ -1,5 +1,7 @@
+import { ServiceError } from '../core/errors.ts';
+import { fenceText } from '../core/fence.ts';
 import type { ServiceHttp } from '../core/http.ts';
-import type { ArrQualityProfileRecord, ProfileDiagnosticsData } from './types.ts';
+import type { ArrQualityProfileRecord, NamingFormats, ProfileDiagnosticsData } from './types.ts';
 
 type RawFormatItem = { name?: string | null; score?: number };
 type RawProfile = { id?: number; name?: string | null; minFormatScore?: number; formatItems?: RawFormatItem[] | null };
@@ -63,4 +65,14 @@ export async function readArrQualityProfile(http: ServiceHttp, id: number): Prom
  */
 export async function updateArrQualityProfile(http: ServiceHttp, profile: ArrQualityProfileRecord): Promise<void> {
     await http.put(`${http.apiRoot}/qualityprofile/${profile.id}`, profile, true);
+}
+
+/** Compare the original templates exactly. Two truncated display strings could look identical. */
+export function namingFormats(service: string, fields: Record<string, string | null | undefined>): NamingFormats {
+    return Object.fromEntries(Object.entries(fields).map(([field, value]) => {
+        if (typeof value !== 'string') {
+            throw new ServiceError('UpstreamError', service, `Missing naming setting ${field}.`);
+        }
+        return [field, { display: fenceText(value, { service, field }), matches: (template: string) => value === template }];
+    }));
 }
