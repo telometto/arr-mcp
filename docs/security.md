@@ -159,6 +159,17 @@ Radarr tool, not just the one you had in mind. If that matters to you, the
 finest control available is a second instance entry with its own permissions
 block.
 
+### Public TRaSH Guides requests
+
+Only an explicit `trash` request to `get_instance_options` reads the public
+TRaSH-Guides/Guides repository. GitHub sees the requesting IP and the
+catalog paths. Searches and comparisons run locally. The reader sends no
+service keys, instance settings or search terms. It uses HTTPS GET on
+`api.github.com` and `raw.githubusercontent.com`, refuses redirects and
+accepts only simple JSON filenames from the directory listing. It limits
+response sizes, parallel reads and time spent fetching each collection.
+Guide descriptions, labels and naming templates are fenced like service text.
+
 ## MCP03 Tool Poisoning
 
 **The risk.** Content the server returns is treated by the model as instruction
