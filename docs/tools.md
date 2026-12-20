@@ -257,9 +257,9 @@ tests:
 
 | Stack | Tools listed | `tools/list` | Roughly |
 | --- | --- | --- | --- |
-| Nothing configured yet | 44 | 115,685 bytes | 28,900 tokens |
-| Radarr, Sonarr, SABnzbd, Jellyfin | 36 | 84,184 bytes | 21,000 tokens |
-| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 42 | 104,438 bytes | 26,100 tokens |
+| Nothing configured yet | 44 | 115,768 bytes | 28,900 tokens |
+| Radarr, Sonarr, SABnzbd, Jellyfin | 36 | 84,267 bytes | 21,100 tokens |
+| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 42 | 104,521 bytes | 26,100 tokens |
 
 Four limits hold it there, each one asserted in `test/app.test.ts`:
 
@@ -1233,11 +1233,11 @@ used by `add_media` and `update_media`.
 
 | [mcp-arr](https://github.com/aplaceforallmystuff/mcp-arr) operation | `trash.action` | Other fields inside `trash` |
 | --- | --- | --- |
-| `trash_list_profiles` | `profiles` | Optional `query` searches names, descriptions, filenames and ids |
+| `trash_list_profiles` | `profiles` | Optional `query` searches names, descriptions, filenames and ids. Optional `limit` and `offset` |
 | `trash_get_profile` | `profile` | `profile` takes a returned guide id, exact name or filename without `.json` |
-| `trash_list_custom_formats` | `formats` | Optional `category` and `offset` |
+| `trash_list_custom_formats` | `formats` | Optional `category`, `limit` and `offset` |
 | `trash_get_naming` | `naming` | Optional `media_server` |
-| `trash_get_quality_sizes` | `sizes` | Optional `type` |
+| `trash_get_quality_sizes` | `sizes` | Optional `type`, `limit` and `offset` |
 | `trash_compare_profile` | `compare_profile` | `profile` and the local numeric `profile_id` |
 | `trash_compare_naming` | `compare_naming` | Optional `media_server` |
 
@@ -1249,8 +1249,14 @@ cutoff, upgrade settings and base custom formats. The profile's score set
 takes precedence over each format's default. A missing score is `null`.
 Zero is an explicit score.
 
-- `formats` returns up to 50 rows. Increase `offset` by 50 while `truncated`
-  is true. Categories are inferred from names and can overlap. Choose
+`profiles`, `formats` and `sizes` filter before paging. Inside `trash`, set
+`limit` (1 to 500, default 50) and `offset` (default 0). The response gives
+the number of matches (`total`) and the number on this page (`returned`).
+If `offset + returned < total`, use that sum as the next `offset`. Otherwise
+stop. A page with 42 of 242 matches at offset 200 is the last page, even
+though `truncated` is true because it omits the first 200 matches.
+
+- `formats` infers categories from names. Categories can overlap. Choose
   `hdr`, `audio`, `resolution`, `source`, `streaming`, `anime`, `unwanted`,
   `release`, `language` or `other`.
 - `sizes` reports MB/min. Both apps offer `anime`. Radarr also offers `movie`,
