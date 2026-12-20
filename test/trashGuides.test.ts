@@ -2213,6 +2213,27 @@ describe('guide request isolation', () => {
         expect(guide).toHaveBeenCalledTimes(13);
     });
 
+    it.each(['false', '', 'typo'])('blocks only guide calls over HTTP with ARR_MCP_TRASH_GUIDES="%s"', async setting => {
+        vi.stubEnv('ARR_MCP_TRASH_GUIDES', setting);
+        onTestFinished(() => { vi.unstubAllEnvs(); });
+        const guide = catalog();
+        const call = client(guide);
+        await expect(call({ app: 'radarr', action: 'profiles' })).rejects.toThrow(/TRaSH Guides.*disabled/i);
+        expect(guide).not.toHaveBeenCalled();
+        expect(await call()).toMatchObject({ items: [], degraded: [] });
+    });
+
+    it('refuses comparisons before reading the local instance or GitHub', async () => {
+        vi.stubEnv('ARR_MCP_TRASH_GUIDES', 'false');
+        onTestFinished(() => { vi.unstubAllEnvs(); });
+        const guide = catalog();
+        const local = vi.fn<typeof fetch>();
+        const call = client(guide, [new RadarrAdapter(config, local)]);
+        await expect(call({ app: 'radarr', action: 'compare_naming' })).rejects.toThrow(/TRaSH Guides.*disabled/i);
+        expect(local).not.toHaveBeenCalled();
+        expect(guide).not.toHaveBeenCalled();
+    });
+
     it('shares a fill across HTTP requests, then refreshes it after an hour', async () => {
         let now = 0;
         const guide = catalog();
