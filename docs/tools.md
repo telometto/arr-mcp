@@ -1255,6 +1255,8 @@ Zero is an explicit score.
   `release`, `language` or `other`.
 - `sizes` reports MB/min. Both apps offer `anime`. Radarr also offers `movie`,
   `sqp-streaming` and `sqp-uhd`, and Sonarr offers `series`. Omit `type` for all.
+  A `max` of 1000 in Sonarr or 2000 in Radarr appears as `"unlimited"`.
+  The `preferred` size stays numeric, even when the maximum is unlimited.
 - `media_server` defaults to `standard`. Choose `plex`, `emby` or `jellyfin`
   for server-specific templates. These use IMDb ids except for Jellyfin
   series folders, which use TVDB. Sonarr includes season folders and
