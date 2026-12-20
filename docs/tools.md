@@ -1277,11 +1277,21 @@ Use `get_profile_issues` for local score checks and Profilarr drift.
 
 The first request can take longer while arr-mcp reads the public GitHub
 catalog. Profile details and comparisons need the custom format catalog
-for scores. Successful reads are shared in memory for an hour. If a profile
-references a missing custom format, arr-mcp refreshes the older catalog once.
-If the reads overlapped, it refreshes both catalogs together.
-If the format is still missing, the tool reports an upstream error. A failed
-download returns an error so a partial list cannot pass for a full one.
+for scores. Complete catalogs are shared in memory for an hour. If a profile
+references a missing format, arr-mcp refreshes the older catalog once.
+If the reads overlapped, it refreshes both catalogs together. If the
+format is still missing, the tool reports an upstream error.
+
+An unknown profile or size type means the catalog loaded successfully.
+If GitHub returns 404 for a required file, the tool reports an upstream
+error. An isolated 404 or server error doesn't block a profile whose
+scores can all be resolved. After three failed format downloads in a
+catalog read, the tool stops starting files and skips any further retry.
+It never caches or lists an incomplete catalog.
+
+GitHub 429 responses mean the request was rate limited. A 403 counts as
+a rate limit only when GitHub reports zero requests remaining, sends
+`Retry-After` or identifies a secondary rate limit in its message.
 
 **Unverified live** (Radarr): Comparing a profile or naming settings with the guides.
 
