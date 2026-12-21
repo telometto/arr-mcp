@@ -28,7 +28,11 @@ type Recommendation = z.infer<typeof settings> & {
 const guide = fencer('trash');
 
 /** Compare raw values, but project only fenced labels and the fields that differ. */
-export function compareProfile(local: LocalProfile, target: Recommendation, formats: { name: string; score: number | null }[]) {
+export function compareProfile(local: LocalProfile, target: Recommendation, formats: {
+    name: string;
+    score: number | null;
+    condition?: { group: string; description: string };
+}[]) {
     const parsed = localProfile.safeParse(local.record);
     if (!parsed.success || parsed.data.id !== local.id) {
         throw new ServiceError('UpstreamError', local.instance, 'Invalid quality profile response.');
@@ -55,7 +59,18 @@ export function compareProfile(local: LocalProfile, target: Recommendation, form
         differences.push({ field: 'cutoff', current: cutoff ? display(cutoff, 'quality') : p.cutoff, recommended: guide(target.cutoff, 'quality') });
     }
     const allowed = new Map(rows.filter(q => q.allowed).map(q => [q.name, q.items]));
-    for (const q of target.items.filter(q => q.allowed)) {
+    // Both APIs list the lowest priority first. Compare only shared, enabled
+    // rows so adding a quality never looks like a reorder. Group members tie.
+    const wanted = target.items.filter(q => q.allowed);
+    const recommended = wanted.map(q => q.name).filter(name => allowed.has(name));
+    const current = [...allowed.keys()].reverse().filter(name => recommended.includes(name));
+    if (current.some((name, i) => name !== recommended[i])) {
+        differences.push({
+            field: 'qualityOrder', current: current.map(name => display(name, 'quality')),
+            recommended: recommended.map(name => guide(name, 'quality'))
+        });
+    }
+    for (const q of wanted) {
         const children = allowed.get(q.name);
         const name = guide(q.name, 'quality');
         if (!children) {
@@ -75,17 +90,25 @@ export function compareProfile(local: LocalProfile, target: Recommendation, form
     // The local API has only local ids. Match format names, including zero scores.
     const scores = new Map(p.formatItems.map(f => [f.name, f.score]));
     const unscored = [];
-    for (const { name, score } of formats) {
+    const conditional = [];
+    for (const { name, score, condition } of formats) {
         const current = scores.get(name);
         const label = guide(name, 'format');
         if (score === null) unscored.push(label);
         if (current === undefined || (score !== null && score !== current)) {
-            differences.push({ field: 'format', name: label, current: current ?? null, recommended: score, action: current === undefined ? 'add' : 'rescore' });
+            const values = { name: label, current: current ?? null, recommended: score };
+            if (condition) {
+                conditional.push({
+                    ...values, group: guide(condition.group, 'group'), description: guide(condition.description, 'description')
+                });
+            } else {
+                differences.push({ field: 'format', ...values, action: current === undefined ? 'add' : 'rescore' });
+            }
         }
         scores.delete(name);
     }
     for (const [name, current] of scores) {
         if (current !== 0) differences.push({ field: 'format', name: display(name, 'format'), current, recommended: null, action: 'review' });
     }
-    return { instance: local.instance, profileId: local.id, localName: display(p.name, 'profile'), differences, unscored };
+    return { instance: local.instance, profileId: local.id, localName: display(p.name, 'profile'), differences, conditional, unscored };
 }

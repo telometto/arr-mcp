@@ -45,6 +45,16 @@ const format = z.object({
 const formatGroup = z.object({
     trash_id: id, custom_formats: z.array(z.object({ trash_id: id })).min(1)
 });
+const profileGroup = formatGroup.extend({
+    name: text, trash_description: text.optional(), default: z.enum(['true', 'false']).optional(),
+    quality_profiles: z.object({ include: z.record(text, id) }),
+    custom_formats: z.array(z.object({
+        trash_id: id, name: text.optional(), required: z.boolean(), default: z.boolean().optional()
+    })).min(1)
+});
+
+// Cache the richer shape when available. Streaming only needs member ids.
+const group = z.union([profileGroup, formatGroup]);
 
 const size = z.object({
     trash_id: id,
@@ -81,6 +91,42 @@ function summary(p: z.infer<typeof profile>) {
         id: p.trash_id, name: fence(p.name, 'profile'),
         description: fence(p.trash_description?.replaceAll('<br>', '\n') ?? '', 'description')
     };
+}
+
+// These default groups depend on HDR equipment or the number of Radarr
+// instances. Use the published group ids so a rename cannot change the advice.
+const setupGroups = new Set([
+    'ef20e67b95a381fb3bc6d1f06ea24f46', // Radarr HDR
+    '7e1724c5da59e7474803ad25be98f6a3', // Sonarr HDR
+    'feee39414cb4052dbc55d8752f87e211'  // SQP single Radarr
+]);
+
+// Base formats take precedence, then required members, then suggestions.
+function groupFormats(
+    p: z.infer<typeof profile>, groups: { data: z.infer<typeof group> }[]
+) {
+    const included = new Set(Object.values(p.formatItems));
+    const required: string[] = [];
+    const hints = new Map<string, string>();
+    const conditional = new Map<string, { group: string; description: string }>();
+    for (const { data } of groups) {
+        if (!('quality_profiles' in data)) invalid();
+        if (data.default !== 'true' || !Object.values(data.quality_profiles.include).includes(p.trash_id)) continue;
+        const dependsOnSetup = setupGroups.has(data.trash_id);
+        for (const member of data.custom_formats) {
+            const id = member.trash_id;
+            if (included.has(id)) continue;
+            if (member.name) hints.set(id, member.name);
+            if (member.required && !dependsOnSetup) {
+                required.push(id);
+                included.add(id);
+                conditional.delete(id);
+            } else if (member.required || member.default) {
+                conditional.set(id, { group: data.name, description: data.trash_description ?? '' });
+            }
+        }
+    }
+    return { required, conditional, hints };
 }
 
 function invalid(): never {
@@ -511,8 +557,8 @@ export class TrashGuides {
         const listing: Listing = { path, loaded: false };
         this.#latest.set(path, listing);
         if (folder === 'cf-groups') {
-            const formats = this.#latest.get(`${app}/cf`);
-            if (formats) formats.groups = listing;
+            const owner = this.#latest.get(`${app}/cf`) ?? this.#latest.get(`${app}/quality-profiles`);
+            if (owner) owner.groups = listing;
         } else if (folder !== 'quality-size') {
             const other = folder === 'cf' ? 'quality-profiles' : 'cf';
             const peer = this.#latest.get(`${app}/${other}`);
@@ -614,10 +660,10 @@ export class TrashGuides {
         });
     }
 
-    #groups(app: GuideApp, formats: Listing) {
-        // A concurrent refresh may have replaced the formats while we read them.
-        if (this.#latest.get(formats.path) !== formats) throw new GuideChanged('cf');
-        return this.#collection(app, 'cf-groups', formatGroup);
+    #groups(app: GuideApp, owner: Listing) {
+        // A concurrent refresh may have replaced the catalog while we read it.
+        if (this.#latest.get(owner.path) !== owner) throw new GuideChanged('cf-groups');
+        return this.#collection(app, 'cf-groups', group);
     }
 
     async formats(app: GuideApp, category?: string) {
@@ -680,7 +726,7 @@ export class TrashGuides {
         ).map(({ data }) => summary(data));
     }
 
-    async #profileCatalogs(app: GuideApp, key: string, failures: FormatFailures, retryIds?: Set<string>) {
+    async #profileCatalogs(app: GuideApp, key: string, failures: FormatFailures, compare: boolean, retryIds?: Set<string>) {
         const profiles = await this.#collection(app, 'quality-profiles', profile);
         // An id takes precedence even if a filename happens to look like one.
         const wanted = key.toLowerCase();
@@ -696,11 +742,19 @@ export class TrashGuides {
             : rows.find(row => row.data.name.toLowerCase() === wanted));
         if (!selected) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown profile. Use the id from profiles.');
         const p = selected.data;
-        if (file) await profiles.recheck([p.trash_id], profileDeadline);
-
         const ids = Object.values(p.formatItems);
         const byId = new Map<string, z.infer<typeof format>>();
-        if (!ids.length) return { p, byId, profiles };
+        const loadGroups = async () => {
+            const groups = await this.#groups(app, profiles.listing);
+            const { rows } = await groups.list(this.#scanDeadline('lookup', 'cf-groups'));
+            return groupFormats(p, rows);
+        };
+        // A comparison can have group scores even if the base profile is empty.
+        let extra = compare && !ids.length ? await loadGroups() : undefined;
+        if (file) await profiles.recheck([p.trash_id], profileDeadline);
+        if (!ids.length && !extra?.required.length && !extra?.conditional.size) {
+            return { p, byId, profiles, ids, extra, formats: undefined, conflict: undefined, failed: undefined };
+        }
 
         // Filenames are hints only. Resolve by id even when a guide renames a file.
         const formats = await this.#collection(app, 'cf', format);
@@ -711,41 +765,58 @@ export class TrashGuides {
         await (profiles.listing.checked ??= profiles.revalidate());
         await (formats.listing.checked ??= formats.revalidate());
         const deadline = this.#scanDeadline('lookup', 'cf');
-        // Also validate any duplicates encountered on the first attempt.
-        await formats.recheck(retryIds ? [...ids, ...retryIds] : ids, deadline);
         const normalize = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, '');
-        const known = new Set<GuideFile>();
-        const names = new Set<string>();
-        for (const [name, id] of Object.entries(p.formatItems)) {
-            const resolved = formats.resolved.get(id);
-            if (resolved) known.add(resolved);
-            else names.add(normalize(name));
+        const scan = async (targets: string[], labels: [string | undefined, string][]) => {
+            await formats.recheck(targets, deadline);
+            const known = new Set<GuideFile>();
+            const names = new Set<string>();
+            for (const [name, id] of labels) {
+                const resolved = formats.resolved.get(id);
+                if (resolved) known.add(resolved);
+                else if (name) names.add(normalize(name));
+            }
+            const matches = formats.files.filter(f => known.has(f) || names.has(normalize(f.slug)));
+            const result = await formats.read(matches, deadline, { ids: targets, failures });
+            for (const { data } of result.rows) byId.set(data.trash_id, data);
+            return { conflict: result.conflict, failed: result.failed };
+        };
+        if (retryIds) await formats.recheck([...retryIds], deadline);
+        if (ids.length) {
+            const base = await scan(ids, Object.entries(p.formatItems));
+            if (!compare || base.conflict || ids.some(id => !byId.has(id))) {
+                return { p, byId, profiles, ids, extra, formats, ...base };
+            }
         }
-        const matches = formats.files.filter(f => known.has(f) || names.has(normalize(f.slug)));
-        const result = await formats.read(matches, deadline, { ids, failures });
-        for (const { data } of result.rows) byId.set(data.trash_id, data);
-        return { p, byId, profiles, formats, conflict: result.conflict, failed: result.failed };
+        // Finish the base lookup first so detail and comparison share failures
+        // and duplicate checks. Group members use the same deadline and budget.
+        extra ??= await loadGroups();
+        const additions = [...extra.required, ...extra.conditional.keys()];
+        if (!additions.length) return { p, byId, profiles, ids, extra, formats, conflict: undefined, failed: undefined };
+        failures.throwIfExhausted();
+        ids.push(...additions);
+        const result = await scan(additions, additions.map(id => [extra.hints.get(id), id]));
+        return { p, byId, profiles, ids, extra, formats, ...result };
     }
 
     async profile(app: GuideApp, key: string, local?: LocalProfile) {
         const wanted = key.trim();
         const failures = new FormatFailures();
-        const first = await this.#profileCatalogs(app, wanted, failures).catch(retryChanged);
+        const first = await this.#profileCatalogs(app, wanted, failures, !!local).catch(retryChanged);
         // Check the listing used by this reader after the last await, before
         // returning any scores. Another scan can find a duplicate while we wait.
         const conflictingFormats = (catalogs: NonNullable<typeof first>) => {
             const { p, profiles, formats, conflict } = catalogs;
             if (profiles.isDisputed(p.trash_id)) invalid();
-            if (formats && (conflict || Object.values(p.formatItems).some(formats.isDisputed))) return formats;
+            if (formats && (conflict || catalogs.ids.some(formats.isDisputed))) return formats;
         };
         const conflict = first && conflictingFormats(first);
         let catalogs;
-        if (!first || conflict || Object.values(first.p.formatItems).some(id => !first.byId.has(id))) {
+        if (!first || conflict || first.ids.some(id => !first.byId.has(id))) {
             // A concurrent lookup may already have replaced this pair.
             first?.profiles.invalidate();
             // A dispute can require a full scan. Leave it for the next lookup at the limit.
             failures.throwIfExhausted();
-            catalogs = await this.#profileCatalogs(app, wanted, failures, first?.conflict);
+            catalogs = await this.#profileCatalogs(app, wanted, failures, !!local, first?.conflict);
             const persistent = conflictingFormats(catalogs);
             if (persistent) {
                 persistent.invalidate();
@@ -758,14 +829,20 @@ export class TrashGuides {
         }
         const { p, byId } = catalogs;
         const set = p.trash_score_set ?? 'default';
-        const scored = Object.entries(p.formatItems).map(([name, id]) => {
+        const scoreFormat = (id: string, name?: string) => {
             const cf = byId.get(id);
             if (!cf) throw new ServiceError('UpstreamError', 'TRaSH Guides', 'The guide profile references a missing custom format.');
             const scores = cf.trash_scores;
             const score = scores && Object.hasOwn(scores, set) ? scores[set] : scores?.default;
-            return { id, name, score: score ?? null };
-        });
-        if (local) return { ...summary(p), ...compareProfile(local, p, scored) };
+            return { id, name: name ?? cf.name, score: score ?? null };
+        };
+        const scored = Object.entries(p.formatItems).map(([name, id]) => scoreFormat(id, name));
+        if (local) {
+            const { required, conditional } = catalogs.extra ?? invalid();
+            const additions = required.map(id => scoreFormat(id));
+            const suggestions = [...conditional].map(([id, condition]) => ({ ...scoreFormat(id), condition }));
+            return { ...summary(p), ...compareProfile(local, p, [...scored, ...additions, ...suggestions]) };
+        }
         return {
             ...summary(p),
             upgradeAllowed: p.upgradeAllowed, cutoff: fence(p.cutoff, 'quality'),

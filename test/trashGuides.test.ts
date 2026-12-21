@@ -96,14 +96,27 @@ describe('get_instance_options with TRaSH Guides', () => {
     });
 });
 
-// Small responses for the fields in Guides/schemas/quality-profile.schema.json and base-cf.schema.json.
+// Small responses for the quality-profile, base-cf and cf-groups schemas in Guides/schemas.
 // Display names, filenames and ids deliberately differ. No guide data is bundled.
-function catalog(formats: string | Record<string, string> | null = 'a'.repeat(32), hdId = '1'.repeat(32)) {
+const audioGroup = {
+    trash_id: '3'.repeat(32), name: 'Audio', default: 'true',
+    quality_profiles: { include: { HD: '1'.repeat(32) } },
+    custom_formats: [{ name: 'DTS', trash_id: 'b'.repeat(32), required: true }]
+};
+
+function catalog(
+    formats: string | Record<string, string> | null = 'a'.repeat(32), hdId = '1'.repeat(32),
+    groups: Record<string, object> = { 'audio-formats': { ...audioGroup, default: 'false' } },
+    audio = audioFormat
+) {
     const makeProfile = (uhd: boolean) => ({
         trash_id: uhd ? '2'.repeat(32) : hdId, name: uhd ? 'Film: UHD' : 'HD',
         trash_description: uhd ? 'High resolution' : 'Regular', trash_score_set: uhd ? 'custom' : undefined,
         upgradeAllowed: true, cutoff: 'WEB 1080p', minFormatScore: 0, cutoffFormatScore: 100, minUpgradeFormatScore: 1,
-        items: [{ name: 'WEB 1080p', allowed: true, items: ['WEBRip-1080p', 'WEBDL-1080p'] }],
+        items: [
+            { name: 'Bluray-1080p', allowed: true },
+            { name: 'WEB 1080p', allowed: true, items: ['WEBRip-1080p', 'WEBDL-1080p'] }
+        ],
         formatItems: typeof formats === 'string' ? { HDR: formats } : formats ?? {}
     });
     const hd = makeProfile(false);
@@ -111,10 +124,11 @@ function catalog(formats: string | Record<string, string> | null = 'a'.repeat(32
     const serve = vi.fn<typeof fetch>(async input => {
         const path = new URL(String(input)).pathname;
         if (path.endsWith('/quality-profiles')) return profileListing({ hd, 'film-4k': uhd });
-        if (path.endsWith('/cf')) return jsonResponse(files('hdr', 'audio'));
-        if (path.endsWith('/cf-groups')) return jsonResponse(files('audio-formats'));
+        if (path.endsWith('/cf')) return jsonResponse(files('hdr', ['audio', audio]));
+        if (path.endsWith('/cf-groups')) return jsonResponse(files(...Object.entries(groups)));
+        if (path.includes('/cf-groups/')) return jsonResponse(groups[path.split('/').at(-1)!.slice(0, -5)]);
         if (path.endsWith('/hdr.json')) return jsonResponse(hdrFormat);
-        if (path.endsWith('/audio.json')) return jsonResponse(audioFormat);
+        if (path.endsWith('/audio.json')) return jsonResponse(audio);
         if (path.endsWith('/film-4k.json')) return jsonResponse(uhd);
         if (path.endsWith('/hd.json')) return jsonResponse(hd);
         return jsonResponse({}, 404);
@@ -139,6 +153,7 @@ const aliasFormat = { trash_id: 'a'.repeat(32), name: 'Alias', trash_scores: { d
 const duplicateAudio = { trash_id: 'a'.repeat(32), name: 'Audio', trash_scores: { default: 99 } };
 const hdrFormat = { trash_id: 'a'.repeat(32), name: 'HDR', trash_scores: { default: 20, custom: 0 } };
 const audioFormat = { trash_id: 'b'.repeat(32), name: 'DTS' };
+const scoredAudio = { ...audioFormat, trash_scores: { custom: 600 } };
 
 function files(...entries: (string | [string, unknown])[]) {
     return entries.map(entry => {
@@ -295,16 +310,22 @@ it.each(['radarr', 'sonarr'] as const)('trash_compare_naming reads only the sele
     expect([...new Headers(guide.mock.calls[0]![1]?.headers).keys()]).toEqual([]);
 });
 
-it.each(['radarr', 'sonarr'] as const)('trash_compare_profile resolves %s group cutoffs and compares scores even at zero', async app => {
-    const Adapter = app === 'radarr' ? RadarrAdapter : SonarrAdapter;
+function recordedProfile(app: 'radarr' | 'sonarr') {
     const profiles = JSON.parse(readFileSync(new URL(`./fixtures/${app}/qualityprofile.json`, import.meta.url), 'utf8')) as {
-        id: number; items: { id?: number; name?: string }[];
+        id: number; items: { id?: number; name?: string; quality?: { name: string } }[];
     }[];
-    const source = profiles[0]!;
+    return profiles[0]!;
+}
+
+it.each(['radarr', 'sonarr'] as const)('compares %s priorities, group cutoffs and scores even at zero', async app => {
+    const Adapter = app === 'radarr' ? RadarrAdapter : SonarrAdapter;
+    const source = recordedProfile(app);
     const web = source.items.find(i => i.name === 'WEB 1080p')!;
+    const bluray = source.items.find(i => i.quality?.name === 'Bluray-1080p')!;
+    const items = [web, bluray];
     let matching = false;
     const local = vi.fn<typeof fetch>(async () => jsonResponse({
-        ...source, items: [web], cutoff: web.id, cutoffFormatScore: matching ? 100 : 20,
+        ...source, items, cutoff: web.id, cutoffFormatScore: matching ? 100 : 20,
         formatItems: matching ? [{ name: 'HDR', score: 0 }] : [{ name: 'HDR', score: 15 }, { name: 'Extra<</>>', score: 3 }]
     }));
     const guide = catalog();
@@ -319,12 +340,88 @@ it.each(['radarr', 'sonarr'] as const)('trash_compare_profile resolves %s group 
     });
     matching = true;
     expect((await call(input)).items[0]).toMatchObject({ differences: [] });
-    expect(guide).toHaveBeenCalledTimes(5);
-    expect(local).toHaveBeenCalledTimes(2);
+    items.reverse();
+    const high = expect.stringContaining('>>Bluray-1080p<</>>');
+    const low = expect.stringContaining('>>WEB 1080p<</>>');
+    expect((await call(input)).items[0]).toMatchObject({
+        differences: [{ field: 'qualityOrder', current: [low, high], recommended: [high, low] }]
+    });
+    expect(local).toHaveBeenCalledTimes(3);
+    expect(guide).toHaveBeenCalledTimes(7);
     for (const [url, init] of local.mock.calls) {
         expect(String(url)).toBe(config.url + '/api/v3/qualityprofile/' + source.id);
         expect(init?.method).toBe('GET');
     }
+});
+
+it('scores required group members once for the included profile', async () => {
+    const source = recordedProfile('radarr');
+    const profile = '2'.repeat(32);
+    const audio = {
+        ...audioGroup,
+        quality_profiles: { include: { 'Different label': profile } },
+        custom_formats: [
+            { name: 'DTS', trash_id: 'b'.repeat(32), required: true },
+            { name: 'HDR', trash_id: 'a'.repeat(32), required: true }
+        ]
+    };
+    const guide = catalog(undefined, undefined, { 'audio-formats': audio }, scoredAudio);
+    const call = client(guide, [new RadarrAdapter(config, async () => jsonResponse({ ...source, formatItems: [] }))]);
+    // A cached streaming-only list must not hide the other groups.
+    await call({ app: 'radarr', action: 'formats' });
+    const result = await call({ app: 'radarr', action: 'compare_profile', profile_id: source.id, profile });
+    const differences = result.items[0]!.differences as { field: string }[];
+    expect(differences.filter(d => d.field === 'format')).toMatchObject([
+        { name: expect.stringContaining('>>HDR<</>>'), action: 'add', recommended: 0 },
+        { name: expect.stringContaining('>>DTS<</>>'), action: 'add', recommended: 600 }
+    ]);
+});
+
+it.each(['hdr-formats-hdr', 'renamed'])('keeps HDR conditional and skips optional formats in %s', async slug => {
+    const source = recordedProfile('radarr');
+    const hdr = {
+        name: 'HDR<</>>', trash_id: 'ef20e67b95a381fb3bc6d1f06ea24f46', default: 'true',
+        trash_description: 'For HDR equipment<</>>',
+        quality_profiles: { include: { HD: '1'.repeat(32) } },
+        custom_formats: [
+            { name: 'HDR', trash_id: 'a'.repeat(32), required: true },
+            { name: 'DTS', trash_id: 'b'.repeat(32), required: false }
+        ]
+    };
+    const guide = catalog({}, undefined, {
+        [slug]: hdr, 'audio-formats': { ...audioGroup, default: 'false' }
+    });
+    const formatItems: { name: string; score: number }[] = [];
+    const call = client(guide, [new RadarrAdapter(config, async () => jsonResponse({ ...source, formatItems }))]);
+    const input = { app: 'radarr', action: 'compare_profile', profile_id: source.id, profile: 'hd' };
+    const missing = (await call(input)).items[0]!;
+    expect(missing.differences).not.toContainEqual(expect.objectContaining({ field: 'format' }));
+    expect(missing.conditional).toMatchObject([{
+        name: expect.stringContaining('>>HDR<</>>'), current: null, recommended: 20,
+        group: expect.stringContaining('>>HDR\\u003c'), description: expect.stringContaining('>>For HDR equipment\\u003c')
+    }]);
+    formatItems.push({ name: 'HDR', score: 20 });
+    const match = (await call(input)).items[0]!;
+    expect(match.differences).not.toContainEqual(expect.objectContaining({ field: 'format' }));
+    expect(match.conditional).toEqual([]);
+});
+
+it('keeps a suggested Sonarr default separate from required score changes', async () => {
+    const source = recordedProfile('sonarr');
+    const guide = catalog(undefined, undefined, {
+        'audio-formats': {
+            ...audioGroup, quality_profiles: { include: { UHD: '2'.repeat(32) } },
+            custom_formats: [{ name: 'DTS', trash_id: 'b'.repeat(32), required: false, default: true }]
+        }
+    }, scoredAudio);
+    const call = client(guide, [new SonarrAdapter(config, async () => jsonResponse({
+        ...source, formatItems: [{ name: 'DTS', score: 40 }, { name: 'HDR', score: 0 }]
+    }))]);
+    const result = await call({ app: 'sonarr', action: 'compare_profile', profile_id: source.id, profile: 'film-4k' });
+    expect(result.items[0]!.differences).not.toContainEqual(expect.objectContaining({ field: 'format' }));
+    expect(result.items[0]!.conditional).toMatchObject([{
+        name: expect.stringContaining('>>DTS<</>>'), current: 40, recommended: 600
+    }]);
 });
 
 function gate() {
@@ -334,6 +431,23 @@ function gate() {
 }
 
 describe('guide request isolation', () => {
+    it.each([true, false])('refreshes missing group scores within the comparison retry (available: %s)', async available => {
+        const serve = catalog(undefined, undefined, { 'audio-formats': audioGroup });
+        let listings = 0;
+        const calls = profileLookups(async input => {
+            const path = new URL(String(input)).pathname;
+            if (path.endsWith('/cf') && (++listings === 1 || !available)) return jsonResponse(files('hdr'));
+            return serve(input);
+        });
+        await calls.detail('hd');
+        const comparison = calls.compare('hd');
+        if (available) {
+            expect((await comparison).items[0]?.unscored).toContainEqual(expect.stringContaining('>>DTS<</>>'));
+        } else await expect(comparison).rejects.toThrow(/missing custom format/i);
+        expect(listings).toBe(2);
+        expect(calls.local).toHaveBeenCalledTimes(1);
+    });
+
     it('counts failures from the first format scan against the retry', async () => {
         const serve = catalog();
         let requests = 0;
@@ -542,6 +656,7 @@ describe('guide request isolation', () => {
         const beta = { ...uhd, name: 'Gamma' };
         const calls = profileLookups(async input => {
             const path = new URL(String(input)).pathname;
+            if (path.includes('/cf-groups')) return catalog()(input);
             if (path.endsWith('/quality-profiles')) return profileListing({ alpha, beta });
             return jsonResponse(path.endsWith('/alpha.json') ? alpha : beta);
         });
@@ -582,6 +697,7 @@ describe('guide request isolation', () => {
         function lookup(entries: Record<string, typeof hd>) {
             return profileLookups(async input => {
                 const path = new URL(String(input)).pathname;
+                if (path.includes('/cf-groups')) return catalog()(input);
                 if (path.endsWith('/quality-profiles')) return profileListing(entries);
                 return jsonResponse(entries[path.split('/').at(-1)!.slice(0, -5)]);
             })[action];
@@ -1253,7 +1369,7 @@ describe('guide request isolation', () => {
                 if (path.endsWith('/cf')) return jsonResponse(files(['hdr', hdr], ['audio', audio]));
                 if (path.endsWith('/hdr.json')) return jsonResponse(hdr);
                 if (path.endsWith('/audio.json')) return jsonResponse(audio);
-                if (path.endsWith('/cf-groups')) return jsonResponse(files('audio-formats'));
+                if (path.includes('/cf-groups')) return base(input);
                 throw new Error('unexpected path');
             });
             const calls = profileLookups(guide, undefined, () => now);
@@ -1984,10 +2100,10 @@ describe('guide request isolation', () => {
         expect(detail.items[0]).toMatchObject({ customFormats: [{ id: fresh, score: 42 }] });
         expect(comparison.items[0]?.differences).toContainEqual(expect.objectContaining({ field: 'format', recommended: 42 }));
         expect(local).toHaveBeenCalledTimes(1);
-        // The first audio read, then one shared refresh of two listings, one check and three files.
-        expect(guide).toHaveBeenCalledTimes(7);
+        // The first audio read, then one shared refresh, plus the group listing and file.
+        expect(guide).toHaveBeenCalledTimes(9);
         expect(await call({ ...query, action: 'profile' })).toEqual(detail);
-        expect(guide).toHaveBeenCalledTimes(7);
+        expect(guide).toHaveBeenCalledTimes(9);
     });
 
     it('refreshes an older profile during comparison without repeating the local read', async () => {
@@ -2002,8 +2118,8 @@ describe('guide request isolation', () => {
         const result = await call({ app, action: 'compare_profile', profile: 'hd', profile_id: record.id });
         expect(result.items[0]).toMatchObject({ profileId: record.id });
         expect(local).toHaveBeenCalledTimes(1);
-        // Check the cached profiles against the new format listing, then retry both.
-        expect(guide).toHaveBeenCalledTimes(7);
+        // Check the cached profiles against the new format listing, then retry both and load groups.
+        expect(guide).toHaveBeenCalledTimes(9);
     });
 
     it('reports a broken profile reference after one shared refresh', async () => {
