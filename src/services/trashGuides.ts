@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { compareProfile, type LocalProfile } from './trashProfile.ts';
 import type { NamingFormats } from './types.ts';
 import * as z from 'zod/v4';
@@ -21,10 +22,14 @@ const series = z.object({
 });
 
 const api = 'https://api.github.com/repos/TRaSH-Guides/Guides/contents/docs/json';
+const maxFiles = 500;
 const directory = z.array(z.object({
     type: z.literal('file'),
+    sha: z.string().regex(/^[a-f0-9]{40}$/).optional(),
     name: z.string().regex(/^[a-z0-9_-]{1,120}\.json$/i)
-})).min(1).max(500);
+}).transform(({ name, sha }) => ({ name, sha, slug: name.slice(0, -5).toLowerCase() }))).min(1).max(maxFiles)
+    .refine(files => new Set(files.map(file => file.name)).size === files.length);
+type GuideFile = z.infer<typeof directory>[number];
 const id = z.string().regex(/^[a-f0-9]{32}$/i).toLowerCase();
 const profile = z.object({
     trash_id: id, name: text, trash_description: text.optional(), visible: text.optional(),
@@ -59,6 +64,15 @@ const categories = {
     language: /french|german|dutch|multi|language|dual audio|vostfr|^fr |^v[ofq]/i
 };
 
+function profileFilename(files: GuideFile[], key: string) {
+    const wanted = key.toLowerCase();
+    const matches = files.filter(file => file.slug === wanted);
+    if (matches.length < 2) return matches[0];
+    const exact = matches.filter(file => file.name.slice(0, -5) === key);
+    if (exact.length !== 1) throw new Error('Ambiguous profile filename. Use the id from profiles.');
+    return exact[0];
+}
+
 function summary(p: z.infer<typeof profile>) {
     return {
         id: p.trash_id, name: fence(p.name, 'profile'),
@@ -75,7 +89,22 @@ function parse<T>(schema: z.ZodType<T>, data: unknown): T {
     return result.success ? result.data : invalid();
 }
 
-async function readJson(response: Response): Promise<unknown> {
+type ListedBlob = { sha: string; folder: GuideFolder };
+
+class GuideChanged extends ServiceError {
+    constructor(folder: GuideFolder) {
+        const file = folder === 'cf' ? 'custom format' : 'profile';
+        super('UpstreamError', 'TRaSH Guides', `A ${file} changed since GitHub listed it.`);
+    }
+}
+
+// Only a blob mismatch warrants retrying a failed read. Use this on the first attempt only.
+function retryChanged(err: unknown) {
+    if (!(err instanceof GuideChanged)) throw err;
+    return undefined;
+}
+
+async function readJson(response: Response, expected?: ListedBlob): Promise<unknown> {
     if (!response.body) invalid();
     const reader: ReadableStreamDefaultReader<Uint8Array> = response.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -90,7 +119,13 @@ async function readJson(response: Response): Promise<unknown> {
         }
         chunks.push(value);
     }
-    return JSON.parse(Buffer.concat(chunks).toString());
+    const body = Buffer.concat(chunks);
+    if (expected) {
+        // Git hashes the blob header and the exact file bytes, including whitespace.
+        const sha = createHash('sha1').update(`blob ${bytes}\0`).update(body).digest('hex');
+        if (sha !== expected.sha) throw new GuideChanged(expected.folder);
+    }
+    return JSON.parse(body.toString());
 }
 
 async function rateLimited(response: Response): Promise<boolean> {
@@ -101,23 +136,342 @@ async function rateLimited(response: Response): Promise<boolean> {
         const body = await readJson(response).catch(() => undefined);
         return z.object({ message: z.string().regex(/secondary rate limit/i) }).safeParse(body).success;
     }
+    // A broken response stream must not hide a refusal or rate limit.
     void response.body?.cancel().catch(() => undefined);
     return status === 429 || (status === 403 && exhausted);
+}
+
+const parallel = 6;
+const maxFormatFailures = 6;
+type GuideFolder = 'quality-profiles' | 'cf' | 'quality-size';
+type Listing = { path: string; loaded: boolean; peer?: Listing; checked?: Promise<void> };
+export type ScanDeadline = (purpose: 'list' | 'lookup', folder: GuideFolder) => AbortSignal;
+
+function timedOut() {
+    return new ServiceError('Timeout', 'TRaSH Guides', 'Could not read GitHub.');
+}
+
+// Share slots across reads and listing refreshes. Only cache misses need a slot.
+class Downloads {
+    #available = parallel;
+    readonly #waiting = new Set<() => void>();
+
+    async run<T>(signal: AbortSignal, load: () => Promise<T>): Promise<T> {
+        if (this.#available > 0) this.#available--;
+        else await new Promise<void>((resolve, reject) => {
+            const start = () => {
+                this.#waiting.delete(start);
+                signal.removeEventListener('abort', expire);
+                resolve();
+            };
+            const expire = () => {
+                this.#waiting.delete(start);
+                reject(timedOut());
+            };
+            this.#waiting.add(start);
+            signal.addEventListener('abort', expire, { once: true });
+        });
+        try {
+            if (signal.aborted) throw timedOut();
+            return await load();
+        } finally {
+            const next = this.#waiting.values().next().value;
+            if (next) next();
+            else this.#available++;
+        }
+    }
+}
+
+type HaltReason = 'complete' | 'failure limit' | 'refusal';
+
+type Scan = {
+    signal: AbortSignal;
+    queued: Set<() => void>;
+    halt: (reason: HaltReason) => void;
+    found: (id: string) => void;
+    fail: (err: unknown, refused: boolean) => void;
+};
+
+// A listing owns the cache. A download belongs to all scans waiting for that file.
+function fileCache<T extends { trash_id: string }>(
+    downloads: Downloads, fetchFile: (file: GuideFile, signal: AbortSignal, onRefusal: () => void) => Promise<T>
+) {
+    const cache = new Map<string, ReturnType<typeof start>>();
+
+    function start(file: GuideFile) {
+        const { name } = file;
+        const controller = new AbortController();
+        const readers = new Set<Scan>();
+        const state: {
+            started: boolean; refused: boolean; result?: T; failure?: { error: unknown };
+        } = { started: false, refused: false };
+        const value = downloads.run(controller.signal, async () => {
+            state.started = true;
+            try {
+                const result = await fetchFile(file, controller.signal, () => {
+                    state.refused = true;
+                    for (const reader of readers) reader.halt('refusal');
+                });
+                state.result = result;
+                // Withdraw queued work before this slot passes to the next download.
+                for (const reader of readers) reader.found(result.trash_id);
+                return result;
+            } catch (err) {
+                // Stop every affected scan before handing the slot to the next file.
+                state.failure = { error: err };
+                for (const reader of readers) reader.fail(err, state.refused);
+                throw err;
+            }
+        });
+        const entry = { value, readers, controller, state };
+        cache.set(name, entry);
+        void value.catch(err => {
+            // Readers still using a stale listing must join its refresh, even after this rejection.
+            if (!(err instanceof GuideChanged) && cache.get(name) === entry) cache.delete(name);
+        });
+        return entry;
+    }
+
+    return async (file: GuideFile, scan: Scan): Promise<T | undefined> => {
+        const { signal } = scan;
+        signal.throwIfAborted();
+        const { name } = file;
+        const entry = cache.get(name) ?? start(file);
+        const { result, failure } = entry.state;
+        // A reader can join after notification but before the rejected promise is evicted.
+        if (failure) {
+            scan.fail(failure.error, entry.state.refused);
+            throw failure.error;
+        }
+        if (result) {
+            scan.found(result.trash_id);
+            return result;
+        }
+        entry.readers.add(scan);
+        if (entry.state.refused) scan.halt('refusal');
+        return new Promise<T | undefined>((resolve, reject) => {
+            const cleanup = () => {
+                signal.removeEventListener('abort', cancel);
+                scan.queued.delete(withdraw);
+                entry.readers.delete(scan);
+            };
+            const detach = () => {
+                cleanup();
+                if (!entry.readers.size && !entry.state.failure && cache.get(name) === entry) {
+                    cache.delete(name);
+                    entry.controller.abort();
+                }
+            };
+            const cancel = () => {
+                detach();
+                reject(signal.reason instanceof Error ? signal.reason : timedOut());
+            };
+            const withdraw = () => {
+                if (entry.state.started) return;
+                detach();
+                resolve(undefined);
+            };
+            if (!entry.state.started) scan.queued.add(withdraw);
+            signal.addEventListener('abort', cancel, { once: true });
+            void entry.value.then(resolve, reject).finally(cleanup);
+        });
+    };
+}
+
+function isRefusal(status: number | undefined) {
+    return status === 401 || status === 403 || status === 429;
+}
+
+function fileFailure(err: unknown): err is ServiceError {
+    if (!(err instanceof ServiceError) || err instanceof GuideChanged) return false;
+    if (err.kind === 'UpstreamError') return !isRefusal(err.status);
+    return err.kind === 'Unreachable' || err.kind === 'Timeout';
+}
+
+// Share the failure count with the one retry, never with a different lookup.
+class FormatFailures {
+    #count = 0;
+    first?: ServiceError;
+
+    get #exhausted() {
+        return this.#count >= maxFormatFailures;
+    }
+
+    record(err: ServiceError) {
+        this.first ??= err;
+        this.#count++;
+        return this.#exhausted;
+    }
+
+    throwIfExhausted() {
+        if (this.#exhausted && this.first) throw this.first;
+    }
+}
+
+type FormatSearch = { ids: string[]; failures: FormatFailures };
+
+// For a profile, try likely filenames first. Only search the remaining files if an id is
+// still missing. Lists always require every file and preserve directory order.
+async function readFiles<T extends { trash_id: string }>(
+    files: GuideFile[], selected: GuideFile[], resolved: ReadonlyMap<string, GuideFile>,
+    load: (file: GuideFile, scan: Scan) => Promise<T | undefined>, deadline: AbortSignal, search?: FormatSearch
+) {
+    const required = search && new Set(search.ids);
+    let halted: HaltReason | undefined;
+    let failed: ServiceError | undefined;
+    const stop = new AbortController();
+    // Only a complete set of ids can make a file failure irrelevant.
+    const canSkip = (err: unknown): err is ServiceError => required !== undefined && !deadline.aborted && fileFailure(err);
+    const reader: Scan = {
+        signal: AbortSignal.any([stop.signal, deadline]),
+        queued: new Set(),
+        halt(reason) {
+            if (halted === 'refusal') return;
+            halted = reason;
+            for (const withdraw of this.queued) withdraw();
+        },
+        found(id) {
+            if (required?.delete(id) && !required.size) this.halt('complete');
+        },
+        fail(err, refused) {
+            // Keep the refusal alive until its body tells us whether GitHub rate limited us.
+            if (halted === 'refusal' && !refused) return;
+            if (!canSkip(err)) stop.abort(err);
+            // Active files can still reveal a duplicate after the last id arrives.
+            else if (search?.failures.record(err)) this.halt('failure limit');
+        }
+    };
+    const scan = (batch: GuideFile[]) => mapLimit(batch, parallel, async file => {
+        if (halted || stop.signal.aborted || required?.size === 0) return;
+        try {
+            const row = await load(file, reader);
+            if (row) return { file, data: row };
+        } catch (err) {
+            // A sibling can fail while the refusal is still being classified.
+            reader.signal.throwIfAborted();
+            if (halted === 'refusal') return;
+            if (!canSkip(err)) throw err;
+            failed ??= err;
+        }
+    });
+    const results = await scan(selected);
+    if (!halted && required?.size) {
+        // Another reader may have resolved a renamed file while our guesses were loading.
+        // Read those cache hits through the same duplicate checks before starting any downloads.
+        const known = new Set([...required].map(id => resolved.get(id)));
+        const remaining = files.filter(file => !selected.includes(file));
+        const hits = remaining.filter(file => known.has(file));
+        if (hits.length) results.push(...await scan(hits));
+        if (!halted && required.size) results.push(...await scan(remaining.filter(file => !known.has(file))));
+    }
+    if (required?.size) search?.failures.throwIfExhausted();
+    const rows = results.filter(row => row !== undefined);
+    return { rows, failed: required?.size ? failed : undefined };
+}
+
+// Each new observation replaces the record or symbol, giving the dispute a new identity.
+type Evidence = { names: Set<string>; blobs: Set<string> };
+type Dispute = Evidence | symbol;
+
+function disputedFiles(files: GuideFile[], { names, blobs }: Evidence) {
+    // A missing name requires a full scan. If a name was reused, also check
+    // every file carrying the original contents under a new name.
+    const listed = new Set(files.map(file => file.name));
+    if ([...names].some(name => !listed.has(name))) return files;
+    return files.filter(file => names.has(file.name) || (file.sha && blobs.has(file.sha)));
+}
+
+// Disputes outlive a failed listing. Only a successful read of the implicated
+// files in the current listing can clear them.
+class Disputes {
+    readonly #pending = new Map<string, Evidence>();
+    #full: symbol | undefined;
+
+    has(id: string, checked?: WeakSet<Dispute>) {
+        const dispute = this.#full ?? this.#pending.get(id);
+        return dispute !== undefined && !checked?.has(dispute);
+    }
+
+    // A slower, expired listing can report a conflict after the current reader
+    // checked both files. Keep the evidence for readers that haven't done so.
+    unresolved(id: string, resolved: Map<string, GuideFile>, files: GuideFile[]) {
+        if (resolved.size === files.length) return false;
+        if (this.#full) return true;
+        const evidence = this.#pending.get(id);
+        if (!evidence) return false;
+        const checked = new Set(resolved.values());
+        return disputedFiles(files, evidence).some(file => !checked.has(file));
+    }
+
+    remember(id: string, first: GuideFile, second: GuideFile) {
+        const previous = this.#pending.get(id);
+        const names = new Set(previous?.names);
+        const blobs = new Set(previous?.blobs);
+        for (const file of [first, second]) {
+            names.add(file.name);
+            if (file.sha) blobs.add(file.sha);
+        }
+        this.#pending.set(id, { names, blobs });
+        // Bound history across revisions, even if filenames, contents or ids keep changing.
+        let count = 0;
+        for (const files of this.#pending.values()) count += Math.max(files.names.size, files.blobs.size);
+        if (this.#full || count > maxFiles) {
+            this.#pending.clear();
+            this.#full = Symbol();
+        }
+    }
+
+    async validate<T>(
+        files: GuideFile[], current: () => boolean, checked: WeakSet<Dispute>,
+        read: (files: GuideFile[]) => Promise<T>, ids?: string[]
+    ) {
+        const full = this.#full;
+        const required = ids && !full ? new Set(ids) : undefined;
+        const pending = new Map([...this.#pending].filter(([id]) => !required || required.has(id)));
+        if (required) {
+            const names = new Set<string>();
+            const blobs = new Set<string>();
+            for (const disputed of pending.values()) {
+                for (const name of disputed.names) names.add(name);
+                for (const sha of disputed.blobs) blobs.add(sha);
+            }
+            files = disputedFiles(files, { names, blobs });
+        }
+        const result = await read(files);
+        // A concurrent failure may have retired this listing during the read.
+        // Its readers checked these versions, but cannot clear them for other listings.
+        if (full) checked.add(full);
+        for (const evidence of pending.values()) checked.add(evidence);
+        if (current()) {
+            // A concurrent scan can add another file to an existing dispute.
+            if (this.#full === full) this.#full = undefined;
+            for (const [id, evidence] of pending) {
+                if (this.#pending.get(id) === evidence) this.#pending.delete(id);
+            }
+        }
+        return result;
+    }
 }
 
 /** Public requests never go through ServiceHttp, which authenticates to a local instance. */
 export class TrashGuides {
     readonly #fetch: typeof fetch;
     readonly #cache: TtlCache;
-    readonly #latest = new Map<string, number>();
-    #generation = 0;
+    readonly #scanDeadline: ScanDeadline;
+    readonly #downloads = new Map<string, Downloads>();
+    readonly #latest = new Map<string, Listing>();
+    readonly #disputes = new Map<string, Disputes>();
 
-    constructor(fetchImpl: typeof fetch = fetch, clock: Clock = Date.now) {
+    constructor(
+        fetchImpl: typeof fetch = fetch, clock: Clock = Date.now,
+        scanDeadline: ScanDeadline = () => AbortSignal.timeout(45_000)
+    ) {
+        this.#scanDeadline = scanDeadline;
         this.#fetch = fetchImpl;
         this.#cache = new TtlCache(clock);
     }
 
-    async #read(url: string, deadline?: AbortSignal, onRefusal?: () => void): Promise<unknown> {
+    async #read(url: string, deadline?: AbortSignal, onRefusal?: () => void, expected?: ListedBlob): Promise<unknown> {
         const timeout = AbortSignal.timeout(10_000);
         const signal = deadline ? AbortSignal.any([deadline, timeout]) : timeout;
         try {
@@ -125,54 +479,135 @@ export class TrashGuides {
             if (!response.ok) {
                 const { status } = response;
                 // Stop scheduling files while we check a possible secondary limit.
-                if (status === 401 || status === 403 || status === 429) onRefusal?.();
+                if (isRefusal(status)) onRefusal?.();
                 const kind = await rateLimited(response) ? 'RateLimited' : 'UpstreamError';
                 throw new ServiceError(kind, 'TRaSH Guides', `GitHub returned HTTP ${status}.`, { status });
             }
-            return await readJson(response);
+            return await readJson(response, expected);
         } catch (err) {
             if (err instanceof ServiceError) throw err;
             if (err instanceof SyntaxError) invalid();
-            throw new ServiceError(signal.aborted ? 'Timeout' : 'Unreachable', 'TRaSH Guides', 'Could not read GitHub.');
+            if (signal.aborted) throw timedOut();
+            throw new ServiceError('Unreachable', 'TRaSH Guides', 'Could not read GitHub.');
         }
     }
 
-    // Cache only whole validated collections. Caller-supplied names never enter URLs or cache keys.
-    #collection<T extends { trash_id: string }>(app: GuideApp, folder: 'quality-profiles' | 'cf' | 'quality-size', schema: z.ZodType<T>) {
+    // A profile and its formats can switch score sets without changing any ids.
+    // Always retire the pair, even if only one file failed.
+    #retire(listing: Listing) {
+        if (this.#latest.get(listing.path) !== listing) return;
+        this.#latest.delete(listing.path);
+        this.#cache.invalidate(listing.path);
+        const { peer } = listing;
+        if (!peer || this.#latest.get(peer.path) !== peer) return;
+        this.#latest.delete(peer.path);
+        this.#cache.invalidate(peer.path);
+    }
+
+    #startListing(app: GuideApp, folder: GuideFolder, path: string) {
+        const expired = this.#latest.get(path);
+        if (expired) this.#retire(expired);
+        const listing: Listing = { path, loaded: false };
+        this.#latest.set(path, listing);
+        if (folder !== 'quality-size') {
+            const other = folder === 'cf' ? 'quality-profiles' : 'cf';
+            const peer = this.#latest.get(`${app}/${other}`);
+            if (peer) {
+                listing.peer = peer;
+                peer.peer = listing;
+                // Only a directory requested after its peer finished loading is
+                // known to be newer. Overlapping requests need both checks.
+                if (peer.loaded) listing.checked = Promise.resolve();
+            }
+        }
+        return listing;
+    }
+
+    async #directory(path: string, folder: GuideFolder) {
+        const files = parse(directory, await this.#read(`${api}/${path}?ref=master`));
+        if (folder !== 'quality-size' && files.some(file => !file.sha)) invalid();
+        return files;
+    }
+
+    // Each validated directory owns its file cache. Expiring or refreshing the listing drops both.
+    #collection<T extends { trash_id: string }>(app: GuideApp, folder: GuideFolder, schema: z.ZodType<T>) {
         const path = `${app}/${folder}`;
         return this.#cache.get(path, ttl, async () => {
-            const generation = ++this.#generation;
-            this.#latest.set(path, generation);
-            const stop = new AbortController();
-            const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(45_000)]);
+            const listing = this.#startListing(app, folder, path);
+            let files: GuideFile[];
             try {
-                const files = parse(directory, await this.#read(`${api}/${path}?ref=master`, deadline));
-                let missing: ServiceError | undefined;
-                // A fill can be shared. Bound each of the two possible fills separately.
-                let failures = 0;
-                let halted = false;
-                const halt = () => { halted = true; };
-                const results = await mapLimit(files, 6, async ({ name }) => {
-                    if (halted) return undefined;
-                    try {
-                        const data = await this.#read(`${raw}/${path}/${name}`, deadline, halt);
-                        return { slug: name.slice(0, -5), data: parse(schema, data) };
-                    } catch (err) {
-                        // Only a profile with all its scores can use an incomplete format catalog.
-                        if (folder !== 'cf' || deadline.aborted || !(err instanceof ServiceError)) throw err;
-                        if (err.status !== 404 && (err.status ?? 0) < 500) throw err;
-                        missing ??= err;
-                        if (++failures >= 3) halt();
-                        return undefined;
-                    }
-                });
-                const rows = results.filter(row => row !== undefined);
-                if (new Set(rows.map(r => r.data.trash_id)).size !== rows.length) invalid();
-                return { rows, path, generation, missing, halted, finished: ++this.#generation };
-            } finally {
-                stop.abort();
+                files = await this.#directory(path, folder);
+                listing.loaded = true;
+            } catch (err) {
+                // TtlCache drops the rejected promise. Drop its ownership too.
+                this.#retire(listing);
+                throw err;
             }
-        }, catalog => catalog.missing ? false : ttl);
+            const downloads = this.#downloads.get(path) ?? new Downloads();
+            this.#downloads.set(path, downloads);
+            const current = () => this.#latest.get(path) === listing;
+            const invalidate = () => this.#retire(listing);
+            const disputes = this.#disputes.get(path) ?? new Disputes();
+            this.#disputes.set(path, disputes);
+            // Keep this evidence even if another reader replaces the listing
+            // and settles the dispute before a slow scan finishes.
+            const checked = new WeakSet<Dispute>();
+            const disputed = new Set<string>();
+            const resolved = new Map<string, GuideFile>();
+            const load = fileCache(downloads, async (file, signal, onRefusal) => {
+                const { name, sha } = file;
+                const expected = folder !== 'quality-size' && sha ? { sha, folder } : undefined;
+                const data = parse(schema, await this.#read(`${raw}/${path}/${name}`, signal, onRefusal, expected));
+                signal.throwIfAborted();
+                // Record the id before anyone can reuse this file. Another file in
+                // the same scan may still be loading, fail or hit the deadline.
+                const previous = resolved.get(data.trash_id);
+                if (previous && previous !== file) {
+                    disputed.add(data.trash_id);
+                    disputes.remember(data.trash_id, previous, file);
+                } else {
+                    resolved.set(data.trash_id, file);
+                }
+                return data;
+            });
+            const read = async (selected: GuideFile[], deadline: AbortSignal, search?: FormatSearch) => {
+                try {
+                    const result = await readFiles(files, selected, resolved, load, deadline, search);
+                    const conflict = new Set<string>();
+                    for (const { data } of result.rows) {
+                        if (disputed.has(data.trash_id)) conflict.add(data.trash_id);
+                    }
+                    if (conflict.size && !search) invalid();
+                    return { ...result, conflict: conflict.size ? conflict : undefined };
+                } catch (err) {
+                    // A deadline alone says nothing about the shared listing.
+                    if (!deadline.aborted || disputed.size) invalidate();
+                    if (deadline.aborted) throw timedOut();
+                    throw err;
+                }
+            };
+            const validate = (deadline: AbortSignal, ids?: string[]) =>
+                disputes.validate(files, current, checked, selected => read(selected, deadline), ids);
+            const list = (deadline = this.#scanDeadline('list', folder)) => validate(deadline);
+            const recheck = async (ids: string[], deadline: AbortSignal) => {
+                if (ids.some(id => disputes.has(id))) await validate(deadline, ids);
+            };
+            const isDisputed = (id: string) => disputed.has(id) ||
+                (current() ? disputes.unresolved(id, resolved, files) : disputes.has(id, checked));
+            const revalidate = async () => {
+                try {
+                    const fresh = await this.#directory(path, folder);
+                    const blobs = new Map(fresh.map(file => [file.name, file.sha]));
+                    if (files.length !== fresh.length || files.some(file => blobs.get(file.name) !== file.sha)) {
+                        throw new GuideChanged(folder);
+                    }
+                } catch (err) {
+                    invalidate();
+                    throw err;
+                }
+            };
+            return { files, read, list, recheck, invalidate, listing, resolved, isDisputed, revalidate };
+        });
     }
 
     async formats(app: GuideApp, category?: string) {
@@ -180,8 +615,8 @@ export class TrashGuides {
         if (filter !== undefined && filter !== 'other' && !Object.hasOwn(categories, filter)) {
             throw new Error(`Choose a category from ${Object.keys(categories).join(', ')}, other.`);
         }
-        const { rows, missing } = await this.#collection(app, 'cf', format);
-        if (missing) throw missing;
+        const list = async () => (await this.#collection(app, 'cf', format)).list();
+        const { rows } = await list().catch(retryChanged) ?? await list();
         return rows.flatMap(({ data }) => {
             const matches = Object.entries(categories).filter(([, pattern]) => pattern.test(data.name)).map(([key]) => key);
             if (matches.length === 0) matches.push('other');
@@ -194,7 +629,8 @@ export class TrashGuides {
     }
 
     async sizes(app: GuideApp, type?: string) {
-        const { rows } = await this.#collection(app, 'quality-size', size);
+        const catalog = await this.#collection(app, 'quality-size', size);
+        const { rows } = await catalog.list();
         const found = rows.filter(({ data }) => type === undefined || data.type === type.toLowerCase());
         if (!found.length) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown size type. Omit type to list them.');
         const unlimitedMax = app === 'sonarr' ? 1000 : 2000;
@@ -209,44 +645,95 @@ export class TrashGuides {
     }
 
     async profiles(app: GuideApp, query = '') {
-        const { rows } = await this.#collection(app, 'quality-profiles', profile);
+        const list = async () => (await this.#collection(app, 'quality-profiles', profile)).list();
+        const { rows } = await list().catch(retryChanged) ?? await list();
         const search = query.trim().toLowerCase();
-        return rows.filter(({ slug, data }) =>
-            data.visible !== 'private' && [slug, data.name, data.trash_description, data.trash_id]
+        return rows.filter(({ file, data }) =>
+            data.visible !== 'private' && [file.slug, data.name, data.trash_description, data.trash_id]
                 .some(value => value?.toLowerCase().includes(search))
         ).map(({ data }) => summary(data));
     }
 
-    async #profileCatalogs(app: GuideApp, wanted: string) {
+    async #profileCatalogs(app: GuideApp, key: string, failures: FormatFailures, retryIds?: Set<string>) {
         const profiles = await this.#collection(app, 'quality-profiles', profile);
-        const p = profiles.rows.find(row => row.data.trash_id === wanted)?.data ??
-            profiles.rows.find(row => row.slug === wanted || row.data.name.toLowerCase() === wanted)?.data;
-        if (!p) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown profile. Use the id from profiles.');
+        // An id takes precedence even if a filename happens to look like one.
+        const wanted = key.toLowerCase();
+        const possibleId = id.safeParse(wanted).success;
+        const file = possibleId ? undefined : profileFilename(profiles.files, key);
+        const profileDeadline = this.#scanDeadline('lookup', 'quality-profiles');
+        const { rows } = file ? await profiles.read([file], profileDeadline) : await profiles.list(profileDeadline);
+        const idMatch = rows.find(row => row.data.trash_id === wanted);
+        // Delay filename disambiguation until a possible id has been ruled out.
+        const filename = possibleId && !idMatch ? profileFilename(profiles.files, key) : file;
+        const selected = idMatch ?? (filename
+            ? rows.find(row => row.file === filename)
+            : rows.find(row => row.data.name.toLowerCase() === wanted));
+        if (!selected) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown profile. Use the id from profiles.');
+        const p = selected.data;
+        if (file) await profiles.recheck([p.trash_id], profileDeadline);
+
+        const ids = Object.values(p.formatItems);
+        const byId = new Map<string, z.infer<typeof format>>();
+        if (!ids.length) return { p, byId, profiles };
+
+        // Filenames are hints only. Resolve by id even when a guide renames a file.
         const formats = await this.#collection(app, 'cf', format);
-        const byId = new Map(formats.rows.map(({ data }) => [data.trash_id, data]));
-        // Overlapping reads can observe either revision, regardless of which started first.
-        const refresh = [];
-        if (profiles.generation < formats.finished) refresh.push(profiles);
-        if (formats.generation < profiles.finished) refresh.push(formats);
-        return { p, byId, refresh, failed: formats.missing, halted: formats.halted };
+        // A list refresh can overtake this lookup while it reads the profile.
+        if (profiles.listing.peer !== formats.listing) throw new GuideChanged('quality-profiles');
+        // Even a cold read can span a score set rename. Share each check
+        // across all lookups using this pair, including the retry.
+        await (profiles.listing.checked ??= profiles.revalidate());
+        await (formats.listing.checked ??= formats.revalidate());
+        const deadline = this.#scanDeadline('lookup', 'cf');
+        // Also validate any duplicates encountered on the first attempt.
+        await formats.recheck(retryIds ? [...ids, ...retryIds] : ids, deadline);
+        const normalize = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const known = new Set<GuideFile>();
+        const names = new Set<string>();
+        for (const [name, id] of Object.entries(p.formatItems)) {
+            const resolved = formats.resolved.get(id);
+            if (resolved) known.add(resolved);
+            else names.add(normalize(name));
+        }
+        const matches = formats.files.filter(f => known.has(f) || names.has(normalize(f.slug)));
+        const result = await formats.read(matches, deadline, { ids, failures });
+        for (const { data } of result.rows) byId.set(data.trash_id, data);
+        return { p, byId, profiles, formats, conflict: result.conflict, failed: result.failed };
     }
 
     async profile(app: GuideApp, key: string, local?: LocalProfile) {
-        const wanted = key.trim().toLowerCase();
-        let catalogs = await this.#profileCatalogs(app, wanted);
-        const firstFailure = catalogs.failed;
-        if (!catalogs.halted && Object.values(catalogs.p.formatItems).some(id => !catalogs.byId.has(id))) {
-            // A concurrent lookup may already have started replacing either catalog.
-            for (const { path, generation } of catalogs.refresh) {
-                if (this.#latest.get(path) === generation) this.#cache.invalidate(path);
+        const wanted = key.trim();
+        const failures = new FormatFailures();
+        const first = await this.#profileCatalogs(app, wanted, failures).catch(retryChanged);
+        // Check the listing used by this reader after the last await, before
+        // returning any scores. Another scan can find a duplicate while we wait.
+        const conflictingFormats = (catalogs: NonNullable<typeof first>) => {
+            const { p, profiles, formats, conflict } = catalogs;
+            if (profiles.isDisputed(p.trash_id)) invalid();
+            if (formats && (conflict || Object.values(p.formatItems).some(formats.isDisputed))) return formats;
+        };
+        const conflict = first && conflictingFormats(first);
+        let catalogs;
+        if (!first || conflict || Object.values(first.p.formatItems).some(id => !first.byId.has(id))) {
+            // A concurrent lookup may already have replaced this pair.
+            first?.profiles.invalidate();
+            // A dispute can require a full scan. Leave it for the next lookup at the limit.
+            failures.throwIfExhausted();
+            catalogs = await this.#profileCatalogs(app, wanted, failures, first?.conflict);
+            const persistent = conflictingFormats(catalogs);
+            if (persistent) {
+                persistent.invalidate();
+                invalid();
             }
-            catalogs = await this.#profileCatalogs(app, wanted);
+        } else catalogs = first;
+        if (catalogs.failed) {
+            catalogs.formats.invalidate();
+            throw failures.first ?? catalogs.failed;
         }
         const { p, byId } = catalogs;
         const set = p.trash_score_set ?? 'default';
         const scored = Object.entries(p.formatItems).map(([name, id]) => {
             const cf = byId.get(id);
-            if (!cf && catalogs.failed) throw firstFailure ?? catalogs.failed;
             if (!cf) throw new ServiceError('UpstreamError', 'TRaSH Guides', 'The guide profile references a missing custom format.');
             const scores = cf.trash_scores;
             const score = scores && Object.hasOwn(scores, set) ? scores[set] : scores?.default;
