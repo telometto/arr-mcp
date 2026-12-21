@@ -77,13 +77,17 @@ const nameCategories = {
 };
 const categories = [...Object.keys(nameCategories), 'streaming', 'other'];
 
-function profileFilename(files: GuideFile[], key: string) {
+function profileMatch<T>(rows: T[], key: string, label: string, name: (row: T) => string) {
     const wanted = key.toLowerCase();
-    const matches = files.filter(file => file.slug === wanted);
+    const matches = rows.filter(row => name(row).toLowerCase() === wanted);
     if (matches.length < 2) return matches[0];
-    const exact = matches.filter(file => file.name.slice(0, -5) === key);
-    if (exact.length !== 1) throw new Error('Ambiguous profile filename. Use the id from profiles.');
+    const exact = matches.filter(row => name(row) === key);
+    if (exact.length !== 1) throw new Error(`Ambiguous profile ${label}. Use the id from profiles.`);
     return exact[0];
+}
+
+function profileFilename(files: GuideFile[], key: string) {
+    return profileMatch(files, key, 'filename', file => file.name.slice(0, -5));
 }
 
 function summary(p: z.infer<typeof profile>) {
@@ -103,14 +107,17 @@ const setupGroups = new Set([
 
 // Base formats take precedence, then required members, then suggestions.
 function groupFormats(
-    p: z.infer<typeof profile>, groups: { data: z.infer<typeof group> }[]
+    p: z.infer<typeof profile>, groups: { data: z.infer<typeof group> }[], invalidate: () => void
 ) {
     const included = new Set(Object.values(p.formatItems));
     const required: string[] = [];
     const hints = new Map<string, string>();
     const conditional = new Map<string, { group: string; description: string }>();
     for (const { data } of groups) {
-        if (!('quality_profiles' in data)) invalid();
+        if (!('quality_profiles' in data)) {
+            invalidate();
+            invalid();
+        }
         if (data.default !== 'true' || !Object.values(data.quality_profiles.include).includes(p.trash_id)) continue;
         const dependsOnSetup = setupGroups.has(data.trash_id);
         for (const member of data.custom_formats) {
@@ -193,7 +200,16 @@ async function rateLimited(response: Response): Promise<boolean> {
 const parallel = 6;
 const maxFormatFailures = 6;
 type GuideFolder = 'quality-profiles' | 'cf' | 'quality-size' | 'cf-groups';
-type Listing = { path: string; loaded: boolean; peer?: Listing; groups?: Listing; checked?: Promise<void> };
+type Listing = { path: string; peer?: Listing; groups?: Listing; owner?: Listing; retiredAt?: number };
+type DirectoryCheck = { loaded: number; checkAfter: (revision: number) => Promise<void> | undefined };
+
+async function checkListings(...directories: DirectoryCheck[]) {
+    for (const directory of directories) {
+        const others = directories.filter(other => other !== directory);
+        await directory.checkAfter(Math.max(...others.map(other => other.loaded)));
+    }
+}
+
 export type ScanDeadline = (purpose: 'list' | 'lookup', folder: GuideFolder) => AbortSignal;
 
 function timedOut() {
@@ -418,9 +434,8 @@ async function readFiles<T extends { trash_id: string }>(
     return { rows, failed: required?.size ? failed : undefined };
 }
 
-// Each new observation replaces the record or symbol, giving the dispute a new identity.
 type Evidence = { names: Set<string>; blobs: Set<string> };
-type Dispute = Evidence | symbol;
+type Settlement = { version: number; token: symbol };
 
 function disputedFiles(files: GuideFile[], { names, blobs }: Evidence) {
     // A missing name requires a full scan. If a name was reused, also check
@@ -433,11 +448,29 @@ function disputedFiles(files: GuideFile[], { names, blobs }: Evidence) {
 // Disputes outlive a failed listing. Only a successful read of the implicated
 // files in the current listing can clear them.
 class Disputes {
-    readonly #pending = new Map<string, Evidence>();
+    readonly #pending = new Map<string, Evidence & { token: symbol }>();
     #full: symbol | undefined;
+    // A retired reader may still hold a score when a newer listing settles its dispute.
+    // Remember only the last settlement per id, never the old listings or their files.
+    readonly #settled = new Map<string, Settlement>();
+    #settledFull?: Settlement;
+    #evictedThrough = 0;
+    #version = 0;
 
-    has(id: string, checked?: WeakSet<Dispute>) {
-        const dispute = this.#full ?? this.#pending.get(id);
+    get version() {
+        return this.#version;
+    }
+
+    settledSince(id: string, version: number, checked: WeakSet<symbol>) {
+        // Two listings can independently validate the same evidence. Only a
+        // settlement the retired reader missed should invalidate its result.
+        const missed = (settled: Settlement | undefined) =>
+            settled !== undefined && settled.version > version && !checked.has(settled.token);
+        return this.#evictedThrough > version || missed(this.#settledFull) || missed(this.#settled.get(id));
+    }
+
+    has(id: string, checked?: WeakSet<symbol>) {
+        const dispute = this.#full ?? this.#pending.get(id)?.token;
         return dispute !== undefined && !checked?.has(dispute);
     }
 
@@ -460,7 +493,7 @@ class Disputes {
             names.add(file.name);
             if (file.sha) blobs.add(file.sha);
         }
-        this.#pending.set(id, { names, blobs });
+        this.#pending.set(id, { names, blobs, token: Symbol() });
         // Bound history across revisions, even if filenames, contents or ids keep changing.
         let count = 0;
         for (const files of this.#pending.values()) count += Math.max(files.names.size, files.blobs.size);
@@ -471,7 +504,7 @@ class Disputes {
     }
 
     async validate<T>(
-        files: GuideFile[], current: () => boolean, checked: WeakSet<Dispute>,
+        files: GuideFile[], current: () => boolean, checked: WeakSet<symbol>,
         read: (files: GuideFile[]) => Promise<T>, ids?: string[]
     ) {
         const full = this.#full;
@@ -490,12 +523,23 @@ class Disputes {
         // A concurrent failure may have retired this listing during the read.
         // Its readers checked these versions, but cannot clear them for other listings.
         if (full) checked.add(full);
-        for (const evidence of pending.values()) checked.add(evidence);
+        for (const evidence of pending.values()) checked.add(evidence.token);
         if (current()) {
             // A concurrent scan can add another file to an existing dispute.
-            if (this.#full === full) this.#full = undefined;
+            if (full && this.#full === full) {
+                this.#full = undefined;
+                this.#settled.clear();
+                this.#settledFull = { version: ++this.#version, token: full };
+            }
             for (const [id, evidence] of pending) {
-                if (this.#pending.get(id) === evidence) this.#pending.delete(id);
+                if (this.#pending.get(id) !== evidence) continue;
+                this.#pending.delete(id);
+                this.#settled.set(id, { version: ++this.#version, token: evidence.token });
+            }
+            if (this.#settled.size > maxFiles) {
+                // Older readers must revalidate if we can no longer distinguish affected ids.
+                this.#settled.clear();
+                this.#evictedThrough = ++this.#version;
             }
         }
         return result;
@@ -508,6 +552,8 @@ export class TrashGuides {
     readonly #cache: TtlCache;
     readonly #scanDeadline: ScanDeadline;
     readonly #downloads = new Map<string, Downloads>();
+    // Order directory responses independently of the TTL clock, even in the same millisecond.
+    #revision = 0;
     readonly #latest = new Map<string, Listing>();
     readonly #disputes = new Map<string, Disputes>();
 
@@ -545,6 +591,7 @@ export class TrashGuides {
     // Always retire the pair, even if only one file failed.
     #retire(listing: Listing) {
         if (this.#latest.get(listing.path) !== listing) return;
+        listing.retiredAt = this.#disputes.get(listing.path)?.version ?? 0;
         this.#latest.delete(listing.path);
         this.#cache.invalidate(listing.path);
         if (listing.peer) this.#retire(listing.peer);
@@ -554,20 +601,20 @@ export class TrashGuides {
     #startListing(app: GuideApp, folder: GuideFolder, path: string) {
         const expired = this.#latest.get(path);
         if (expired) this.#retire(expired);
-        const listing: Listing = { path, loaded: false };
+        const listing: Listing = { path };
         this.#latest.set(path, listing);
         if (folder === 'cf-groups') {
             const owner = this.#latest.get(`${app}/cf`) ?? this.#latest.get(`${app}/quality-profiles`);
-            if (owner) owner.groups = listing;
+            if (owner) {
+                owner.groups = listing;
+                listing.owner = owner;
+            }
         } else if (folder !== 'quality-size') {
             const other = folder === 'cf' ? 'quality-profiles' : 'cf';
             const peer = this.#latest.get(`${app}/${other}`);
             if (peer) {
                 listing.peer = peer;
                 peer.peer = listing;
-                // Only a directory requested after its peer finished loading is
-                // known to be newer. Overlapping requests need both checks.
-                if (peer.loaded) listing.checked = Promise.resolve();
             }
         }
         return listing;
@@ -584,24 +631,29 @@ export class TrashGuides {
         const path = `${app}/${folder}`;
         return this.#cache.get(path, ttl, async () => {
             const listing = this.#startListing(app, folder, path);
+            let checkedThrough = this.#revision;
             let files: GuideFile[];
             try {
                 files = await this.#directory(path, folder);
-                listing.loaded = true;
             } catch (err) {
                 // TtlCache drops the rejected promise. Drop its ownership too.
                 this.#retire(listing);
                 throw err;
             }
+            const loaded = ++this.#revision;
             const downloads = this.#downloads.get(path) ?? new Downloads();
             this.#downloads.set(path, downloads);
             const current = () => this.#latest.get(path) === listing;
-            const invalidate = () => this.#retire(listing);
+            const invalidate = (err?: unknown) => {
+                // A changed group also invalidates the profile and scores it was paired with.
+                if (err instanceof GuideChanged && listing.owner && current()) this.#retire(listing.owner);
+                this.#retire(listing);
+            };
             const disputes = this.#disputes.get(path) ?? new Disputes();
             this.#disputes.set(path, disputes);
             // Keep this evidence even if another reader replaces the listing
             // and settles the dispute before a slow scan finishes.
-            const checked = new WeakSet<Dispute>();
+            const checked = new WeakSet<symbol>();
             const disputed = new Set<string>();
             const resolved = new Map<string, GuideFile>();
             const load = fileCache(downloads, async (file, signal, onRefusal) => {
@@ -631,7 +683,7 @@ export class TrashGuides {
                     return { ...result, conflict: conflict.size ? conflict : undefined };
                 } catch (err) {
                     // A deadline alone says nothing about the shared listing.
-                    if (!deadline.aborted || disputed.size) invalidate();
+                    if (!deadline.aborted || disputed.size) invalidate(err);
                     if (deadline.aborted) throw timedOut();
                     throw err;
                 }
@@ -642,8 +694,11 @@ export class TrashGuides {
             const recheck = async (ids: string[], deadline: AbortSignal) => {
                 if (ids.some(id => disputes.has(id))) await validate(deadline, ids);
             };
-            const isDisputed = (id: string) => disputed.has(id) ||
-                (current() ? disputes.unresolved(id, resolved, files) : disputes.has(id, checked));
+            const isDisputed = (id: string) => {
+                if (disputed.has(id)) return true;
+                if (listing.retiredAt === undefined) return disputes.unresolved(id, resolved, files);
+                return disputes.has(id, checked) || disputes.settledSince(id, listing.retiredAt, checked);
+            };
             const revalidate = async () => {
                 try {
                     const fresh = await this.#directory(path, folder);
@@ -652,11 +707,21 @@ export class TrashGuides {
                         throw new GuideChanged(folder);
                     }
                 } catch (err) {
-                    invalidate();
+                    invalidate(err);
                     throw err;
                 }
             };
-            return { files, read, list, recheck, invalidate, listing, resolved, isDisputed, revalidate };
+            // Check a directory once against every newer or overlapping listing.
+            // Concurrent readers share the check, including its failure.
+            let check: Promise<void> | undefined;
+            const checkAfter = (revision: number) => {
+                if (checkedThrough < revision) {
+                    checkedThrough = this.#revision;
+                    check = revalidate();
+                }
+                return check;
+            };
+            return { files, read, list, recheck, invalidate, listing, resolved, isDisputed, loaded, checkAfter };
         });
     }
 
@@ -739,20 +804,22 @@ export class TrashGuides {
         const filename = possibleId && !idMatch ? profileFilename(profiles.files, key) : file;
         const selected = idMatch ?? (filename
             ? rows.find(row => row.file === filename)
-            : rows.find(row => row.data.name.toLowerCase() === wanted));
+            : profileMatch(rows, key, 'name', row => row.data.name));
         if (!selected) throw new ServiceError('NotFound', 'TRaSH Guides', 'Unknown profile. Use the id from profiles.');
         const p = selected.data;
         const ids = Object.values(p.formatItems);
         const byId = new Map<string, z.infer<typeof format>>();
-        const loadGroups = async () => {
-            const groups = await this.#groups(app, profiles.listing);
-            const { rows } = await groups.list(this.#scanDeadline('lookup', 'cf-groups'));
-            return groupFormats(p, rows);
-        };
         // A comparison can have group scores even if the base profile is empty.
-        let extra = compare && !ids.length ? await loadGroups() : undefined;
+        const earlyGroups = compare && !ids.length ? await this.#groups(app, profiles.listing) : undefined;
+        const loadGroups = async (groups: NonNullable<typeof earlyGroups>) => {
+            const { rows } = await groups.list(this.#scanDeadline('lookup', 'cf-groups'));
+            return groupFormats(p, rows, groups.invalidate);
+        };
+        let extra = earlyGroups && await loadGroups(earlyGroups);
+        const needsFormats = ids.length || extra?.required.length || extra?.conditional.size;
+        if (earlyGroups && !needsFormats) await checkListings(profiles, earlyGroups);
         if (file) await profiles.recheck([p.trash_id], profileDeadline);
-        if (!ids.length && !extra?.required.length && !extra?.conditional.size) {
+        if (!needsFormats) {
             return { p, byId, profiles, ids, extra, formats: undefined, conflict: undefined, failed: undefined };
         }
 
@@ -760,10 +827,8 @@ export class TrashGuides {
         const formats = await this.#collection(app, 'cf', format);
         // A list refresh can overtake this lookup while it reads the profile.
         if (profiles.listing.peer !== formats.listing) throw new GuideChanged('quality-profiles');
-        // Even a cold read can span a score set rename. Share each check
-        // across all lookups using this pair, including the retry.
-        await (profiles.listing.checked ??= profiles.revalidate());
-        await (formats.listing.checked ??= formats.revalidate());
+        if (earlyGroups) await checkListings(profiles, formats, earlyGroups);
+        else await checkListings(profiles, formats);
         const deadline = this.#scanDeadline('lookup', 'cf');
         const normalize = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, '');
         const scan = async (targets: string[], labels: [string | undefined, string][]) => {
@@ -789,7 +854,11 @@ export class TrashGuides {
         }
         // Finish the base lookup first so detail and comparison share failures
         // and duplicate checks. Group members use the same deadline and budget.
-        extra ??= await loadGroups();
+        if (!extra) {
+            const groups = await this.#groups(app, profiles.listing);
+            await checkListings(profiles, formats, groups);
+            extra = await loadGroups(groups);
+        }
         const additions = [...extra.required, ...extra.conditional.keys()];
         if (!additions.length) return { p, byId, profiles, ids, extra, formats, conflict: undefined, failed: undefined };
         failures.throwIfExhausted();
