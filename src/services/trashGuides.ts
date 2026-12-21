@@ -75,6 +75,36 @@ function parse<T>(schema: z.ZodType<T>, data: unknown): T {
     return result.success ? result.data : invalid();
 }
 
+async function readJson(response: Response): Promise<unknown> {
+    if (!response.body) invalid();
+    const reader: ReadableStreamDefaultReader<Uint8Array> = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.length;
+        if (bytes > 1024 * 1024) {
+            await reader.cancel();
+            invalid();
+        }
+        chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString());
+}
+
+async function rateLimited(response: Response): Promise<boolean> {
+    const { status, headers } = response;
+    const exhausted = headers.get('x-ratelimit-remaining') === '0' || headers.has('retry-after');
+    if (status === 403 && !exhausted) {
+        // GitHub can report a secondary limit in the message alone. Never echo the body.
+        const body = await readJson(response).catch(() => undefined);
+        return z.object({ message: z.string().regex(/secondary rate limit/i) }).safeParse(body).success;
+    }
+    void response.body?.cancel().catch(() => undefined);
+    return status === 429 || (status === 403 && exhausted);
+}
+
 /** Public requests never go through ServiceHttp, which authenticates to a local instance. */
 export class TrashGuides {
     readonly #fetch: typeof fetch;
@@ -87,32 +117,19 @@ export class TrashGuides {
         this.#cache = new TtlCache(clock);
     }
 
-    async #read(url: string, deadline?: AbortSignal): Promise<unknown> {
+    async #read(url: string, deadline?: AbortSignal, onRefusal?: () => void): Promise<unknown> {
         const timeout = AbortSignal.timeout(10_000);
         const signal = deadline ? AbortSignal.any([deadline, timeout]) : timeout;
         try {
             const response = await this.#fetch(url, { method: 'GET', redirect: 'error', credentials: 'omit', signal });
             if (!response.ok) {
-                await response.body?.cancel();
                 const { status } = response;
-                const kind = status === 429 || status === 403 ? 'RateLimited' : status === 404 ? 'NotFound' : 'UpstreamError';
+                // Stop scheduling files while we check a possible secondary limit.
+                if (status === 401 || status === 403 || status === 429) onRefusal?.();
+                const kind = await rateLimited(response) ? 'RateLimited' : 'UpstreamError';
                 throw new ServiceError(kind, 'TRaSH Guides', `GitHub returned HTTP ${status}.`, { status });
             }
-            if (!response.body) invalid();
-            const reader: ReadableStreamDefaultReader<Uint8Array> = response.body.getReader();
-            const chunks: Uint8Array[] = [];
-            let bytes = 0;
-            for (;;) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                bytes += value.length;
-                if (bytes > 1024 * 1024) {
-                    await reader.cancel();
-                    invalid();
-                }
-                chunks.push(value);
-            }
-            return JSON.parse(Buffer.concat(chunks).toString());
+            return await readJson(response);
         } catch (err) {
             if (err instanceof ServiceError) throw err;
             if (err instanceof SyntaxError) invalid();
@@ -130,16 +147,32 @@ export class TrashGuides {
             const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(45_000)]);
             try {
                 const files = parse(directory, await this.#read(`${api}/${path}?ref=master`, deadline));
-                const rows = await mapLimit(files, 6, async ({ name }) => {
-                    const data = await this.#read(`${raw}/${path}/${name}`, deadline);
-                    return { slug: name.slice(0, -5), data: parse(schema, data) };
+                let missing: ServiceError | undefined;
+                // A fill can be shared. Bound each of the two possible fills separately.
+                let failures = 0;
+                let halted = false;
+                const halt = () => { halted = true; };
+                const results = await mapLimit(files, 6, async ({ name }) => {
+                    if (halted) return undefined;
+                    try {
+                        const data = await this.#read(`${raw}/${path}/${name}`, deadline, halt);
+                        return { slug: name.slice(0, -5), data: parse(schema, data) };
+                    } catch (err) {
+                        // Only a profile with all its scores can use an incomplete format catalog.
+                        if (folder !== 'cf' || deadline.aborted || !(err instanceof ServiceError)) throw err;
+                        if (err.status !== 404 && (err.status ?? 0) < 500) throw err;
+                        missing ??= err;
+                        if (++failures >= 3) halt();
+                        return undefined;
+                    }
                 });
+                const rows = results.filter(row => row !== undefined);
                 if (new Set(rows.map(r => r.data.trash_id)).size !== rows.length) invalid();
-                return { rows, path, generation, finished: ++this.#generation };
+                return { rows, path, generation, missing, halted, finished: ++this.#generation };
             } finally {
                 stop.abort();
             }
-        });
+        }, catalog => catalog.missing ? false : ttl);
     }
 
     async formats(app: GuideApp, category?: string) {
@@ -147,7 +180,8 @@ export class TrashGuides {
         if (filter !== undefined && filter !== 'other' && !Object.hasOwn(categories, filter)) {
             throw new Error(`Choose a category from ${Object.keys(categories).join(', ')}, other.`);
         }
-        const { rows } = await this.#collection(app, 'cf', format);
+        const { rows, missing } = await this.#collection(app, 'cf', format);
+        if (missing) throw missing;
         return rows.flatMap(({ data }) => {
             const matches = Object.entries(categories).filter(([, pattern]) => pattern.test(data.name)).map(([key]) => key);
             if (matches.length === 0) matches.push('other');
@@ -194,13 +228,14 @@ export class TrashGuides {
         const refresh = [];
         if (profiles.generation < formats.finished) refresh.push(profiles);
         if (formats.generation < profiles.finished) refresh.push(formats);
-        return { p, byId, refresh };
+        return { p, byId, refresh, failed: formats.missing, halted: formats.halted };
     }
 
     async profile(app: GuideApp, key: string, local?: LocalProfile) {
         const wanted = key.trim().toLowerCase();
         let catalogs = await this.#profileCatalogs(app, wanted);
-        if (Object.values(catalogs.p.formatItems).some(id => !catalogs.byId.has(id))) {
+        const firstFailure = catalogs.failed;
+        if (!catalogs.halted && Object.values(catalogs.p.formatItems).some(id => !catalogs.byId.has(id))) {
             // A concurrent lookup may already have started replacing either catalog.
             for (const { path, generation } of catalogs.refresh) {
                 if (this.#latest.get(path) === generation) this.#cache.invalidate(path);
@@ -211,6 +246,7 @@ export class TrashGuides {
         const set = p.trash_score_set ?? 'default';
         const scored = Object.entries(p.formatItems).map(([name, id]) => {
             const cf = byId.get(id);
+            if (!cf && catalogs.failed) throw firstFailure ?? catalogs.failed;
             if (!cf) throw new ServiceError('UpstreamError', 'TRaSH Guides', 'The guide profile references a missing custom format.');
             const scores = cf.trash_scores;
             const score = scores && Object.hasOwn(scores, set) ? scores[set] : scores?.default;
