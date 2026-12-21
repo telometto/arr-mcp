@@ -11,7 +11,7 @@ export const TrashInput = z.strictObject({
     action: Action,
     query: z.string().optional(),
     include_hidden: z.boolean().optional(),
-    profile: z.string().min(1).optional(),
+    profile: z.string().trim().min(1).optional(),
     profile_id: z.int().min(1).optional(),
     type: z.string().optional(),
     category: z.string().optional(),
