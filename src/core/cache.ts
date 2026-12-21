@@ -1,10 +1,9 @@
 /**
  * A TTL map, **not an LRU**.
  *
- * Eviction solves unbounded key growth, and the key space here is about a dozen
- * entries; one library per service, one health per service. An LRU would be
- * machinery for a problem this project cannot have, and every line of it would
- * be untested by any scenario a user can reach.
+ * Callers bound their key space. Library entries are keyed by service.
+ * Each TRaSH directory listing owns a separate file cache with at most
+ * 500 validated filenames. Replacing the listing drops that cache too.
  */
 export type Clock = () => number;
 
