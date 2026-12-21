@@ -89,7 +89,7 @@ describe('get_instance_options with TRaSH Guides', () => {
 
 // Small responses for the fields in Guides/schemas/quality-profile.schema.json and base-cf.schema.json.
 // Display names, filenames and ids deliberately differ. No guide data is bundled.
-function catalog() {
+function catalog(profileFormatId = 'a'.repeat(32)) {
     return vi.fn<typeof fetch>(async input => {
         const path = new URL(String(input)).pathname;
         if (path.endsWith('/quality-profiles')) return jsonResponse(files('hd', 'film-4k'));
@@ -103,7 +103,7 @@ function catalog() {
             trash_description: uhd ? 'High resolution' : 'Regular', trash_score_set: uhd ? 'custom' : undefined,
             upgradeAllowed: true, cutoff: 'WEB 1080p', minFormatScore: 0, cutoffFormatScore: 100, minUpgradeFormatScore: 1,
             items: [{ name: 'WEB 1080p', allowed: true, items: ['WEBRip-1080p', 'WEBDL-1080p'] }],
-            formatItems: { HDR: 'a'.repeat(32) }
+            formatItems: { HDR: profileFormatId }
         });
     });
 }
@@ -227,7 +227,92 @@ it.each(['radarr', 'sonarr'] as const)('trash_compare_profile resolves %s group 
     }
 });
 
+function gate() {
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    return { wait, release };
+}
+
 describe('guide request isolation', () => {
+    it('shares one refresh of both catalogs when a profile read spans an older format read', async () => {
+        const serve = catalog();
+        const started = gate();
+        const published = gate();
+        let current = false;
+        const guide = vi.fn<typeof fetch>(async input => {
+            const url = String(input);
+            if (url.endsWith('/hd.json')) {
+                started.release();
+                await published.wait;
+            }
+            if (!current && url.endsWith('/cf?ref=master')) return jsonResponse(files('audio'));
+            return serve(input);
+        });
+        const call = client(guide, [], () => 0);
+        const app = 'radarr';
+        const pending = call({ app, action: 'profiles' });
+        await started.wait;
+        await call({ app, action: 'formats' });
+        current = true;
+        published.release();
+        await pending;
+
+        guide.mockClear();
+        const query = { app, action: 'profile', profile: 'hd' };
+        const [first, second] = await Promise.all([call(query), call(query)]);
+        expect(first.items[0]).toMatchObject({ customFormats: [{ score: 20 }] });
+        expect(second).toEqual(first);
+        expect(await call(query)).toEqual(first);
+        for (const folder of ['quality-profiles', 'cf']) {
+            expect(guide.mock.calls.filter(([url]) => String(url).endsWith('/' + folder + '?ref=master'))).toHaveLength(1);
+        }
+    });
+
+    it('shares one format refresh when a newer profile needs a missing format before expiry', async () => {
+        let now = 0;
+        const guide = catalog().mockResolvedValueOnce(jsonResponse(files('audio')));
+        const call = client(guide, [], () => now);
+        const app = 'radarr';
+        expect((await call({ app, action: 'formats' })).items).toHaveLength(1);
+
+        now += 60_000;
+        const input = { app, action: 'profile', profile: 'film-4k' };
+        const results = await Promise.all([call(input), call(input), call(input)]);
+        for (const result of results) {
+            expect(result.items[0]).toMatchObject({ customFormats: [{ id: 'a'.repeat(32), score: 0 }] });
+        }
+        expect(await call(input)).toEqual(results[0]);
+        expect((await call({ app, action: 'formats' })).items).toHaveLength(2);
+        // Two initial reads, three for profiles and three for the refreshed formats.
+        expect(guide).toHaveBeenCalledTimes(8);
+    });
+
+    it('refreshes an older profile during comparison without repeating the local read', async () => {
+        const record = JSON.parse(readFileSync(new URL('./fixtures/radarr/qualityprofile-detail.json', import.meta.url), 'utf8')) as { id: number };
+        const local = vi.fn<typeof fetch>(async () => jsonResponse(record));
+        let guide = catalog('c'.repeat(32));
+        const call = client(input => guide(input), [new RadarrAdapter(config, local)], () => 0);
+        const app = 'radarr';
+        await call({ app, action: 'profiles' });
+
+        guide = catalog();
+        const result = await call({ app, action: 'compare_profile', profile: 'hd', profile_id: record.id });
+        expect(result.items[0]).toMatchObject({ profileId: record.id });
+        expect(local).toHaveBeenCalledTimes(1);
+        expect(guide).toHaveBeenCalledTimes(6);
+    });
+
+    it('reports a broken profile reference after one shared refresh', async () => {
+        const guide = catalog('c'.repeat(32));
+        const call = client(guide, [], () => 0);
+        const app = 'sonarr';
+        await call({ app, action: 'formats' });
+        const input = { app, action: 'profile', profile: 'hd' };
+        await Promise.all([call(input), call(input)].map(result =>
+            expect(result).rejects.toThrow(/upstream error.*profile.*missing custom format/i)));
+        expect(guide).toHaveBeenCalledTimes(9);
+    });
+
     it('shares a fill across HTTP requests, then refreshes it after an hour', async () => {
         let now = 0;
         const guide = catalog();

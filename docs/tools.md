@@ -1277,7 +1277,10 @@ Use `get_profile_issues` for local score checks and Profilarr drift.
 
 The first request can take longer while arr-mcp reads the public GitHub
 catalog. Profile details and comparisons need the custom format catalog
-for scores. Successful reads are shared in memory for an hour. A failed
+for scores. Successful reads are shared in memory for an hour. If a profile
+references a missing custom format, arr-mcp refreshes the older catalog once.
+If the reads overlapped, it refreshes both catalogs together.
+If the format is still missing, the tool reports an upstream error. A failed
 download returns an error so a partial list cannot pass for a full one.
 
 **Unverified live** (Radarr): Comparing a profile or naming settings with the guides.
