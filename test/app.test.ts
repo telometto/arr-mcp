@@ -499,7 +499,18 @@ describe('the advertised tool surface', () => {
         const tools = await listToolsOf(appWith(cfg));
         expect(tools.find(t => t.name === 'get_instance_options')).toMatchObject({
             annotations: { readOnlyHint: true },
-            inputSchema: { properties: { trash: { properties: { app: { enum: ['radarr', 'sonarr'] } } } } }
+            inputSchema: { properties: { trash: { properties: {
+                app: { enum: ['radarr', 'sonarr'] },
+                limit: { type: 'integer', minimum: 1, maximum: 500 },
+                offset: { type: 'integer', minimum: 0 }
+            } } } },
+            outputSchema: {
+                required: ['items', 'degraded'],
+                properties: {
+                    total: { type: 'integer' }, returned: { type: 'integer' },
+                    offset: { type: 'integer' }, truncated: { type: 'boolean' }
+                }
+            }
         });
     });
 

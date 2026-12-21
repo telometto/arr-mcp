@@ -1,4 +1,5 @@
 import * as z from 'zod/v4';
+import { applyLimit, DEFAULT_LIMIT, LimitSchema, OffsetSchema } from '../core/shape.ts';
 import { hasNaming, hasProfileRead, type ServiceAdapter } from '../services/types.ts';
 import { resolveInstance } from './resolveInstance.ts';
 import { MediaServer, type TrashGuides } from '../services/trashGuides.ts';
@@ -11,14 +12,21 @@ export const TrashInput = z.strictObject({
     profile_id: z.int().min(1).optional(),
     type: z.string().optional(),
     category: z.string().optional(),
-    offset: z.int().min(0).optional(),
+    // Apply defaults only to lists. Other actions reject explicit paging arguments.
+    limit: LimitSchema.removeDefault().optional(),
+    offset: OffsetSchema.removeDefault().optional(),
     media_server: MediaServer.optional()
 });
 
 type Request = z.infer<typeof TrashInput>;
 const filters: Record<Request['action'], (keyof Request)[]> = {
-    profiles: ['query'], profile: ['profile'], formats: ['category', 'offset'], sizes: ['type'],
-    naming: ['media_server'], compare_naming: ['media_server'], compare_profile: ['profile', 'profile_id']
+    profiles: ['query', 'limit', 'offset'],
+    formats: ['category', 'limit', 'offset'],
+    sizes: ['type', 'limit', 'offset'],
+    profile: ['profile'],
+    naming: ['media_server'],
+    compare_naming: ['media_server'],
+    compare_profile: ['profile', 'profile_id']
 };
 
 export async function readGuide(
@@ -41,15 +49,10 @@ export async function readGuide(
         return full ?? resolveInstance(adapters, app, instance);
     };
     let items: unknown[];
-    let page: { total: number; offset: number; truncated: boolean } | undefined;
     switch (action) {
-        case 'formats': {
-            const formats = await guides.formats(app, input.category);
-            const offset = input.offset ?? 0;
-            items = formats.slice(offset, offset + 50);
-            page = { total: formats.length, offset, truncated: offset + items.length < formats.length };
+        case 'formats':
+            items = await guides.formats(app, input.category);
             break;
-        }
         case 'sizes':
             items = await guides.sizes(app, input.type);
             break;
@@ -78,6 +81,9 @@ export async function readGuide(
             items = [await guides.naming(app, media_server)];
             break;
     }
-    const structuredContent = { app, action, items, ...page, degraded: [] };
+    const result = filters[action].includes('limit')
+        ? applyLimit(items, input.limit ?? DEFAULT_LIMIT, input.offset)
+        : { items };
+    const structuredContent = { app, action, ...result, degraded: [] };
     return { content: [{ type: 'text' as const, text: JSON.stringify(structuredContent) }], structuredContent };
 }

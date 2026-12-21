@@ -43,7 +43,7 @@ function client(fetchGuide: typeof fetch, adapters: ServiceAdapter[] = [], clock
         const { result, error } = rpcPayload<{
             isError?: boolean;
             content: { text: string }[];
-            structuredContent: { items: Record<string, unknown>[]; total?: number };
+            structuredContent: { items: Record<string, unknown>[]; total?: number; offset?: number; returned?: number };
         }>(await response.text());
         if (!result || result.isError) throw new Error(error?.message ?? result?.content[0]?.text);
         return result.structuredContent;
@@ -57,7 +57,7 @@ describe('get_instance_options with TRaSH Guides', () => {
             episodes: { standard: { default: 'Episode<</>>' }, daily: { default: 'Daily' }, anime: { default: 'Anime' } }
         }));
         const call = client(fetchGuide);
-        await call();
+        expect(await call()).toEqual({ items: [], degraded: [] });
         expect(fetchGuide).not.toHaveBeenCalled();
         const result = await call({ app: 'sonarr', action: 'naming', media_server: 'jellyfin' });
         expect(result.items[0]).toMatchObject({
@@ -76,10 +76,17 @@ describe('get_instance_options with TRaSH Guides', () => {
     it.each(['radarr', 'sonarr'])('trash_list_profiles search opens the right %s trash_get_profile with score overrides', async app => {
         const call = client(catalog());
         const listed = await call({ app, action: 'profiles', query: 'High' });
-        expect(listed.items).toHaveLength(1);
+        expect(listed).toMatchObject({ total: 1, offset: 0, returned: 1, truncated: false });
+        expect(await call({ app, action: 'profiles', limit: 1, offset: 1 })).toMatchObject({
+            total: 2, offset: 1, returned: 1, truncated: true, items: listed.items
+        });
+        expect(await call({ app, action: 'profiles', query: 'no match' })).toMatchObject({
+            total: 0, offset: 0, returned: 0, truncated: false, items: []
+        });
         const { id } = listed.items[0]!;
         expect(id).toBe('2'.repeat(32));
         const detail = await call({ app, action: 'profile', profile: id });
+        expect(detail).not.toHaveProperty('returned');
         expect(detail.items[0]).toMatchObject({
             id, name: expect.stringContaining('>>Film: UHD<</>>'),
             customFormats: [{ score: 0, name: expect.stringContaining('>>HDR<</>>') }]
@@ -169,7 +176,13 @@ it.each([
     expect((await call({ app, action: 'sizes', type: 'anime' })).items).toMatchObject([
         { type: 'anime', qualities: [{ min: 5, preferred, max: 'unlimited' }] }
     ]);
-    expect((await call({ app, action: 'sizes' })).items).toHaveLength(2);
+    expect(await call({ app, action: 'sizes' })).toMatchObject({ total: 2, offset: 0, returned: 2, truncated: false });
+    expect(await call({ app, action: 'sizes', limit: 1, offset: 1 })).toMatchObject({
+        total: 2, offset: 1, returned: 1, truncated: true, items: [{ type: 'anime' }]
+    });
+    expect(await call({ app, action: 'sizes', type: 'anime', offset: 1 })).toMatchObject({
+        total: 1, offset: 1, returned: 0, truncated: true, items: []
+    });
     await expect(call({ app, action: 'sizes', type: 'missing' })).rejects.toThrow(/not found/i);
 });
 
@@ -2088,6 +2101,11 @@ describe('guide request isolation', () => {
         await expect(call({ app, action: 'compare_profile', profile_id: 1, profile: 'hd' })).rejects.toThrow(/not configured/);
         await expect(call({ app, action: 'compare_naming' })).rejects.toThrow(/not configured/);
         await expect(call({ app, action: 'profiles', category: 'audio' })).rejects.toThrow(/category/);
+        await expect(call({ app, action: 'profile', profile: 'hd', limit: 1 })).rejects.toThrow(/limit/);
+        await expect(call({ app, action: 'naming', offset: 0 })).rejects.toThrow(/offset/);
+        await expect(call({ app, action: 'formats', limit: 0 })).rejects.toThrow(/limit/);
+        await expect(call({ app, action: 'profiles', limit: 501 })).rejects.toThrow(/limit/);
+        await expect(call({ app, action: 'sizes', offset: -1 })).rejects.toThrow(/offset/);
         await expect(call({ app, action: 'profiles' }, { instance: 'hd' })).rejects.toThrow(/instance/);
         await expect(call({ app, action: 'profiles' }, { service: 'sonarr' })).rejects.toThrow(/agree/);
         expect(guide).not.toHaveBeenCalled();
@@ -2110,12 +2128,20 @@ it('pages a shared custom format catalog after filtering and bounds parallel dow
     });
     const call = client(guide);
     const input = { action: 'formats', app: 'radarr', category: 'HDR' };
-    const [first, second] = await Promise.all([call(input), call({ ...input, offset: 50 })]);
-    expect(first).toMatchObject({ total: 52, truncated: true });
+    const [first, last] = await Promise.all([call(input), call({ ...input, offset: 50 })]);
+    expect(first).toMatchObject({ total: 52, offset: 0, returned: 50, truncated: true });
     expect(first.items).toHaveLength(50);
-    expect(second).toMatchObject({ total: 52, truncated: false, items: [
+    expect(first.offset! + first.returned!).toBeLessThan(first.total!);
+    const middle = await call({ ...input, offset: 25, limit: 25 });
+    expect(middle).toMatchObject({ total: 52, offset: 25, returned: 25, truncated: true });
+    expect(middle.items).toEqual(first.items.slice(25));
+    expect(last).toMatchObject({ total: 52, offset: 50, returned: 2, truncated: true, items: [
         { name: expect.stringContaining('>>HDR 51<</>>') }, { name: expect.stringContaining('>>HDR 52<</>>') }
     ] });
+    expect(last.offset! + last.returned!).toBe(last.total);
+    expect(await call({ ...input, offset: 52 })).toMatchObject({
+        total: 52, offset: 52, returned: 0, truncated: true, items: []
+    });
     expect(peak).toBeLessThanOrEqual(6);
     expect(guide).toHaveBeenCalledTimes(54);
 });

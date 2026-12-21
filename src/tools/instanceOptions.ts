@@ -4,7 +4,7 @@ import { serviceOf, type ServiceId } from '../config/schema.ts';
 import { ServiceError } from '../core/errors.ts';
 import { logger } from '../core/logger.ts';
 import { humanBytes } from '../core/disks.ts';
-import { READ_ONLY, listText, toolInput } from '../core/shape.ts';
+import { READ_ONLY, listText, toolInput, TruncationSchema } from '../core/shape.ts';
 import { hasMediaAdd, type ServiceAdapter } from '../services/types.ts';
 import { TrashGuides } from '../services/trashGuides.ts';
 import { INSTANCE_PARAM_DESCRIPTION } from './resolveInstance.ts';
@@ -105,10 +105,10 @@ const GetInstanceOptionsInput = toolInput({
     instance: z.string().optional().describe(INSTANCE_PARAM_DESCRIPTION)
 });
 
-const GetInstanceOptionsOutput = z.looseObject({
-    items: z.array(z.unknown()),
-    degraded: z.array(z.string())
-});
+// Only the three guide lists are paged. Local options and single results omit these fields.
+const GetInstanceOptionsOutput = TruncationSchema
+    .partial({ total: true, returned: true, offset: true, truncated: true })
+    .extend({ degraded: z.array(z.string()) });
 
 const folderText = (f: InstanceOptions['rootFolders'][number]): string => {
     const notes = [
@@ -128,7 +128,7 @@ export function registerGetInstanceOptions(server: McpServer, adapters: readonly
             title: 'Instance options',
             annotations: READ_ONLY,
             description:
-                'List local quality profile ids, root folders and tags for add_media and update_media. Or pass `trash` for TRaSH Guides from GitHub. Only comparisons need a configured instance. Field reference: arr://docs/get_instance_options.',
+                'List local profile ids, root folders and tags, or pass `trash` for TRaSH Guides on GitHub. Field reference: arr://docs/get_instance_options.',
             inputSchema: GetInstanceOptionsInput,
             outputSchema: GetInstanceOptionsOutput
         },
