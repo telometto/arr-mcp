@@ -100,6 +100,10 @@ export async function readGuide(
     adapters: readonly ServiceAdapter[],
     instance?: string
 ) {
+    // Both transports enter here before a comparison can read a local instance.
+    if ((process.env.ARR_MCP_TRASH_GUIDES ?? 'true').trim().toLowerCase() !== 'true') {
+        throw new Error('TRaSH Guides are disabled on this server. Omit trash to read local instance options.');
+    }
     const { app, action, media_server = 'standard' } = input;
     const { required = [], optional = [] } = fields[action];
     const allowed = new Set(['app', 'action', ...required, ...optional]);

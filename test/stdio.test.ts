@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InMemoryTransport, type JSONRPCMessage } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mcpServerFactory } from '../src/app.ts';
 import { ConfigSchema } from '../src/config/schema.ts';
 import { WriteAudit } from '../src/core/audit.ts';
@@ -14,6 +14,7 @@ import { WebhookEvents } from '../src/core/webhookEvents.ts';
 import type { ServiceAdapter } from '../src/services/types.ts';
 import { STDIO_CALLER, serveOverStdio, stdioCeiling } from '../src/stdio.ts';
 import { TOOL_NAMES } from '../src/tools/register.ts';
+import { jsonResponse } from './helpers/serve.ts';
 
 const initialize: JSONRPCMessage = {
     jsonrpc: '2.0',
@@ -53,22 +54,29 @@ async function connect(serve: (transport: InMemoryTransport) => Promise<{ close(
 
 const dirs: string[] = [];
 afterEach(async () => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
 });
 
+async function connectEmpty() {
+    const dir = await mkdtemp(join(tmpdir(), 'arr-mcp-stdio-'));
+    dirs.push(dir);
+    const connection = await connect(transport =>
+        serveOverStdio({
+            configDir: dir,
+            audit: WriteAudit.ephemeral(),
+            events: WebhookEvents.ephemeral(),
+            sessions: new Sessions(),
+            transport
+        })
+    );
+    return { dir, ...connection };
+}
+
 describe('MCP over stdio', () => {
     it('starts from an empty config directory and lists every tool', async () => {
-        const dir = await mkdtemp(join(tmpdir(), 'arr-mcp-stdio-'));
-        dirs.push(dir);
-        const { client, handle } = await connect(transport =>
-            serveOverStdio({
-                configDir: dir,
-                audit: WriteAudit.ephemeral(),
-                events: WebhookEvents.ephemeral(),
-                sessions: new Sessions(),
-                transport
-            })
-        );
+        const { dir, client, handle } = await connectEmpty();
         try {
             const listed = (await client.request({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as {
                 result?: { tools: { name: string }[] };
@@ -80,6 +88,34 @@ describe('MCP over stdio', () => {
             });
             // Seeded like any first start, so the same directory later opens in the config UI.
             expect(await readFile(join(dir, 'config.yaml'), 'utf8')).toContain('auth:');
+        } finally {
+            await handle.close();
+        }
+    });
+
+    it.each(['false', 'true'])('respects ARR_MCP_TRASH_GUIDES=%s without services', async setting => {
+        vi.stubEnv('ARR_MCP_TRASH_GUIDES', setting);
+        const guide = vi.fn<typeof fetch>(async () => jsonResponse({ folder: { default: 'Folder' }, file: { standard: 'Movie' } }));
+        vi.stubGlobal('fetch', guide);
+        const { client, handle } = await connectEmpty();
+        try {
+            const answer = await client.request({
+                jsonrpc: '2.0', id: 1, method: 'tools/call',
+                params: { name: 'get_instance_options', arguments: { trash: { app: 'radarr', action: 'naming' } } }
+            });
+            if (setting === 'false') {
+                expect(guide).not.toHaveBeenCalled();
+                expect(answer).toMatchObject({
+                    result: { isError: true, content: [{ text: expect.stringMatching(/TRaSH Guides.*disabled/i) }] }
+                });
+            } else {
+                expect(guide).toHaveBeenCalledTimes(1);
+                expect(answer).toMatchObject({
+                    result: { structuredContent: { action: 'naming', items: [
+                        { recommended: { standardMovieFormat: expect.stringContaining('>>Movie<</>>') } }
+                    ] } }
+                });
+            }
         } finally {
             await handle.close();
         }

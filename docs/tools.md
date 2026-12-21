@@ -1229,7 +1229,9 @@ appears here.
 Pass `trash` to read [TRaSH Guides](https://trash-guides.info/) over stdio or
 HTTP. Set `trash.app` to `radarr` or `sonarr` even on a stack with neither
 configured. Omit `trash` for the [local options](#profiles-root-folders-and-tags-get_instance_options)
-used by `add_media` and `update_media`.
+used by `add_media` and `update_media`. Local options remain available when
+the operator [disables guide lookups](configuration.md#environment-variables)
+with `ARR_MCP_TRASH_GUIDES=false`.
 
 | [mcp-arr](https://github.com/aplaceforallmystuff/mcp-arr) operation | `trash.action` | Other fields inside `trash` |
 | --- | --- | --- |
