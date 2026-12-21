@@ -112,6 +112,7 @@ function catalog(formats: string | Record<string, string> | null = 'a'.repeat(32
         const path = new URL(String(input)).pathname;
         if (path.endsWith('/quality-profiles')) return profileListing({ hd, 'film-4k': uhd });
         if (path.endsWith('/cf')) return jsonResponse(files('hdr', 'audio'));
+        if (path.endsWith('/cf-groups')) return jsonResponse(files('audio-formats'));
         if (path.endsWith('/hdr.json')) return jsonResponse(hdrFormat);
         if (path.endsWith('/audio.json')) return jsonResponse(audioFormat);
         if (path.endsWith('/film-4k.json')) return jsonResponse(uhd);
@@ -157,6 +158,59 @@ it.each(['radarr', 'sonarr'])('trash_list_custom_formats filters %s by category 
         { name: expect.stringContaining('>>DTS<</>>'), categories: ['audio'] }
     ]);
     await expect(call({ app, action: 'formats', category: 'invented' })).rejects.toThrow();
+});
+
+it.each([true, false])('refreshes a stale format list once for a new streaming member (available: %s)', async available => {
+    const base = catalog();
+    const group = { trash_id: '3'.repeat(32), custom_formats: [{ trash_id: audioFormat.trash_id }] };
+    let listings = 0;
+    const guides = new TrashGuides(async input => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith('/cf') && (++listings === 1 || !available)) return jsonResponse(files('hdr'));
+        if (path.endsWith('/cf-groups')) return jsonResponse(files(['streaming-services-general', group]));
+        if (path.endsWith('/streaming-services-general.json')) return jsonResponse(group);
+        return base(input);
+    });
+    await guides.profile('radarr', 'hd');
+    const results = Promise.all([guides.formats('radarr', 'streaming'), guides.formats('radarr', 'streaming')]);
+    if (available) {
+        for (const page of await results) expect(page).toMatchObject([{ id: audioFormat.trash_id }]);
+    } else await expect(results).rejects.toThrow(/missing custom format/i);
+    expect(listings).toBe(2);
+});
+
+it.each([['radarr', 'BCORE'], ['sonarr', 'ABEMA']] as const)('pages distinct %s streaming formats by group membership', async (app, label) => {
+    const first = 'a'.repeat(32);
+    const second = 'b'.repeat(32);
+    const formats = {
+        one: { trash_id: first, name: label },
+        two: { trash_id: 'c'.repeat(32), name: 'Streaming Extra' },
+        three: { trash_id: second, name: 'Anime HD' }
+    };
+    const groups = {
+        'streaming-services-anime': { trash_id: '1'.repeat(32), custom_formats: [{ trash_id: second }] },
+        'audio-formats': {},
+        'streaming-services-general': { trash_id: '2'.repeat(32), custom_formats: [{ trash_id: second }, { trash_id: first }] }
+    };
+    const guide = vi.fn<typeof fetch>(async input => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith('/cf')) return jsonResponse(files(...Object.entries(formats)));
+        if (path.endsWith('/cf-groups')) return jsonResponse(files(...Object.entries(groups)));
+        const slug = path.split('/').at(-1)!.slice(0, -5);
+        return jsonResponse(Object.entries({ ...formats, ...groups }).find(([key]) => key === slug)?.[1]);
+    });
+    const call = client(guide);
+    const query = { app, action: 'formats', category: 'streaming', limit: 1 };
+    expect(await call(query)).toMatchObject({
+        total: 2, returned: 1, offset: 0, items: [{ id: first, categories: ['streaming'] }]
+    });
+    expect(await call({ ...query, offset: 1 })).toMatchObject({
+        total: 2, returned: 1, offset: 1, items: [{ id: second, categories: expect.arrayContaining(['anime', 'streaming']) }]
+    });
+    expect((await call({ app, action: 'formats' })).items).toMatchObject([
+        { categories: ['streaming'] }, { categories: ['other'] }, { categories: expect.arrayContaining(['anime', 'streaming']) }
+    ]);
+    expect(guide).toHaveBeenCalledTimes(7);
 });
 
 it.each([
@@ -1199,6 +1253,7 @@ describe('guide request isolation', () => {
                 if (path.endsWith('/cf')) return jsonResponse(files(['hdr', hdr], ['audio', audio]));
                 if (path.endsWith('/hdr.json')) return jsonResponse(hdr);
                 if (path.endsWith('/audio.json')) return jsonResponse(audio);
+                if (path.endsWith('/cf-groups')) return jsonResponse(files('audio-formats'));
                 throw new Error('unexpected path');
             });
             const calls = profileLookups(guide, undefined, () => now);
@@ -1337,7 +1392,7 @@ describe('guide request isolation', () => {
         const body = '{"trash_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Vidéo"}\n';
         const guide = catalog().mockResolvedValueOnce(jsonResponse([file])).mockResolvedValueOnce(new Response(body));
         expect(await new TrashGuides(guide).formats('radarr')).toMatchObject([{ id: hdrFormat.trash_id }]);
-        expect(guide).toHaveBeenCalledTimes(2);
+        expect(guide).toHaveBeenCalledTimes(3);
     });
 
     describe.each(['formats', 'profiles'] as const)('%s listing', action => {
@@ -1826,9 +1881,9 @@ describe('guide request isolation', () => {
         }
         expect(await call(input)).toEqual(results[0]);
         expect((await call({ app, action: 'formats' })).items).toHaveLength(2);
-        // Two initial reads, the selected profile and a shared listing check,
-        // then five reads for the fresh pair and one for the remaining format.
-        expect(guide).toHaveBeenCalledTimes(11);
+        // Three initial reads, the selected profile and a shared listing check,
+        // then five reads for the fresh pair plus the remaining format and group listing.
+        expect(guide).toHaveBeenCalledTimes(13);
     });
 
     it.each(['profile', 'compare_profile'])('refreshes formats for a previously unread profile on the first %s', async action => {
@@ -1959,9 +2014,9 @@ describe('guide request isolation', () => {
         const input = { app, action: 'profile', profile: 'hd' };
         await Promise.all([call(input), call(input)].map(result =>
             expect(result).rejects.toThrow(/upstream error.*profile.*missing custom format/i)));
-        // Three format reads, two profile reads and a shared format listing check,
+        // Three format reads, the group listing, two profile reads and a shared format listing check,
         // then one complete retry of both directories, the listing check and three files.
-        expect(guide).toHaveBeenCalledTimes(12);
+        expect(guide).toHaveBeenCalledTimes(13);
     });
 
     it('shares a fill across HTTP requests, then refreshes it after an hour', async () => {
@@ -2118,6 +2173,7 @@ it('pages a shared custom format catalog after filtering and bounds parallel dow
     let peak = 0;
     const guide = vi.fn<typeof fetch>(async input => {
         const path = new URL(String(input)).pathname;
+        if (path.endsWith('/cf-groups')) return jsonResponse(files('hdr-formats-hdr'));
         const bodyFor = (key: string) => ({ trash_id: key.padStart(32, '0'), name: key === '0' ? 'FLAC' : 'HDR ' + key });
         if (path.endsWith('/cf')) return jsonResponse(files(...names.map((key): [string, unknown] => [key, bodyFor(key)])));
         const key = path.split('/').at(-1)!.slice(0, -5);
@@ -2143,7 +2199,7 @@ it('pages a shared custom format catalog after filtering and bounds parallel dow
         total: 52, offset: 52, returned: 0, truncated: true, items: []
     });
     expect(peak).toBeLessThanOrEqual(6);
-    expect(guide).toHaveBeenCalledTimes(54);
+    expect(guide).toHaveBeenCalledTimes(55);
 });
 
 it('reports missing qualities and formats without leaking raw profile text', async () => {
