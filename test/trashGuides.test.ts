@@ -19,7 +19,12 @@ import { jsonResponse } from './helpers/serve.ts';
 const token = 'a'.repeat(64);
 const raw = 'https://raw.githubusercontent.com/TRaSH-Guides/Guides/master/docs/json';
 
-function client(fetchGuide: typeof fetch, adapters: ServiceAdapter[] = [], clock = Date.now, deadline?: ScanDeadline) {
+function client(...args: Parameters<typeof rpcClient>) {
+    const call = rpcClient(...args);
+    return async (...input: Parameters<typeof call>) => (await call(...input)).structuredContent;
+}
+
+function rpcClient(fetchGuide: typeof fetch, adapters: ServiceAdapter[] = [], clock = Date.now, deadline?: ScanDeadline) {
     const audit = WriteAudit.ephemeral();
     const logs = LogStore.ephemeral();
     const config = ConfigSchema.parse({ auth: { bearer_token: token }, services: {}, tools: { hide_unusable: true } });
@@ -46,7 +51,7 @@ function client(fetchGuide: typeof fetch, adapters: ServiceAdapter[] = [], clock
             structuredContent: { items: Record<string, unknown>[]; total?: number; offset?: number; returned?: number };
         }>(await response.text());
         if (!result || result.isError) throw new Error(error?.message ?? result?.content[0]?.text);
-        return result.structuredContent;
+        return { structuredContent: result.structuredContent, text: result.content[0]!.text };
     };
 }
 
@@ -56,10 +61,12 @@ describe('get_instance_options with TRaSH Guides', () => {
             series: { 'jellyfin-tvdb': 'TVDB', default: 'Plain' }, season: { default: 'Season' },
             episodes: { standard: { default: 'Episode<</>>' }, daily: { default: 'Daily' }, anime: { default: 'Anime' } }
         }));
-        const call = client(fetchGuide);
-        expect(await call()).toEqual({ items: [], degraded: [] });
+        const call = rpcClient(fetchGuide);
+        expect((await call()).structuredContent).toEqual({ items: [], degraded: [] });
         expect(fetchGuide).not.toHaveBeenCalled();
-        const result = await call({ app: 'sonarr', action: 'naming', media_server: 'jellyfin' });
+        const { structuredContent: result, text } = await call({ app: 'sonarr', action: 'naming', media_server: 'jellyfin' });
+        expect(text).toContain('standardEpisodeFormat = <<untrusted:trash.naming>>Episode\\u003c');
+        expect(text).toContain('seriesFolderFormat = <<untrusted:trash.naming>>TVDB<</>>');
         expect(result.items[0]).toMatchObject({
             allFolderOptions: [expect.stringContaining('>>jellyfin-tvdb<</>>'), expect.stringContaining('>>default<</>>')],
             allFileOptions: [expect.stringContaining('>>default<</>>')],
@@ -94,6 +101,28 @@ describe('get_instance_options with TRaSH Guides', () => {
         expect(await call({ app, action: 'profile', profile: 'film-4k' })).toEqual(detail);
         await expect(call({ app, action: 'profile', profile: '../oops' })).rejects.toThrow(/not found/i);
     });
+});
+
+it('renders only the requested rows with their guide ids and keeps the structured page intact', async () => {
+    const call = rpcClient(catalog());
+    const page = await call({ app: 'radarr', action: 'formats', limit: 1, offset: 1 });
+    const id = 'b'.repeat(32);
+    const name = '<<untrusted:trash.format>>DTS<</>>';
+    expect(page.structuredContent).toEqual({
+        app: 'radarr', action: 'formats', degraded: [], total: 2, offset: 1, returned: 1, truncated: true,
+        items: [{ id, name, categories: ['audio'], defaultScore: null }]
+    });
+    expect(page.text.split('\n')).toEqual(['Radarr formats, 1 of 2 (offset 1).', `${name} (${id}), audio, no default score`]);
+
+    const profiles = { app: 'radarr', action: 'profiles' };
+    expect((await call({ ...profiles, query: 'absent' })).text).toBe('Radarr profiles, 0 of 0.');
+    const listed = await call({ ...profiles, query: 'High' });
+    const profile = '2'.repeat(32);
+    expect(listed.structuredContent.items[0]!.id).toBe(profile);
+    expect(listed.text.split('\n')).toEqual(['Radarr profiles, 1 of 1.', `<<untrusted:trash.profile>>Film: UHD<</>> (${profile})`]);
+    const detail = await call({ app: 'radarr', action: 'profile', profile });
+    expect(detail.text).toContain('Cutoff = <<untrusted:trash.quality>>WEB 1080p<</>>');
+    expect(detail.text).toContain('<<untrusted:trash.format>>HDR<</>> = 0');
 });
 
 // Small responses for the quality-profile, base-cf and cf-groups schemas in Guides/schemas.
@@ -233,23 +262,28 @@ it.each([
     { app: 'radarr', type: 'sqp-uhd', min: 12.5, preferred: 1999, max: 2000 }
 ])('trash_get_quality_sizes keeps $app preferred sizes numeric when the maximum is unlimited', async row => {
     const { app, type, min, preferred, max } = row;
-    const call = client(async input => {
+    const call = rpcClient(async input => {
         const path = new URL(String(input)).pathname;
         if (path.endsWith('/quality-size')) return jsonResponse(files(type, 'anime'));
         const anime = path.endsWith('anime.json');
         return jsonResponse({ trash_id: (anime ? 'a' : 'b').repeat(32), type: anime ? 'anime' : type,
-            qualities: [{ quality: 'WEBDL-1080p', min: anime ? 5 : min, preferred, max }] });
+            qualities: [{ quality: 'HD\n<</>>', min: anime ? 5 : min, preferred, max }] });
     });
+    const { structuredContent, text } = await call({ app, action: 'sizes', type });
+    expect(text.split('\n')).toEqual([
+        `${app === 'radarr' ? 'Radarr' : 'Sonarr'} sizes, 1 of 1.`,
+        `${type} (MB/min) <<untrusted:trash.quality>>HD \\u003c\\u003c/\\u003e\\u003e<</>> min ${min}, preferred ${preferred}, max unlimited`
+    ]);
     const expected = { type, unit: 'MB/min', qualities: [{ min, preferred, max: 'unlimited' }] };
-    expect((await call({ app, action: 'sizes', type })).items).toMatchObject([expected]);
-    expect((await call({ app, action: 'sizes', type: 'anime' })).items).toMatchObject([
+    expect(structuredContent.items).toMatchObject([expected]);
+    expect((await call({ app, action: 'sizes', type: 'anime' })).structuredContent.items).toMatchObject([
         { type: 'anime', qualities: [{ min: 5, preferred, max: 'unlimited' }] }
     ]);
-    expect(await call({ app, action: 'sizes' })).toMatchObject({ total: 2, offset: 0, returned: 2, truncated: false });
-    expect(await call({ app, action: 'sizes', limit: 1, offset: 1 })).toMatchObject({
+    expect((await call({ app, action: 'sizes' })).structuredContent).toMatchObject({ total: 2, offset: 0, returned: 2, truncated: false });
+    expect((await call({ app, action: 'sizes', limit: 1, offset: 1 })).structuredContent).toMatchObject({
         total: 2, offset: 1, returned: 1, truncated: true, items: [{ type: 'anime' }]
     });
-    expect(await call({ app, action: 'sizes', type: 'anime', offset: 1 })).toMatchObject({
+    expect((await call({ app, action: 'sizes', type: 'anime', offset: 1 })).structuredContent).toMatchObject({
         total: 1, offset: 1, returned: 0, truncated: true, items: []
     });
     await expect(call({ app, action: 'sizes', type: 'missing' })).rejects.toThrow(/not found/i);
@@ -285,20 +319,26 @@ it.each(['radarr', 'sonarr'] as const)('trash_compare_naming reads only the sele
         : { seriesFolderFormat: 'Series', seasonFolderFormat: 'Season', standardEpisodeFormat: title,
             dailyEpisodeFormat: 'Daily', animeEpisodeFormat: 'Anime' } satisfies SonarrNaming));
     const other = vi.fn<typeof fetch>();
-    const call = client(guide, [new Adapter({ ...config, name: 'hd' }, other), new Adapter({ ...config, name: '4k' }, local)]);
+    const call = rpcClient(guide, [new Adapter({ ...config, name: 'hd' }, other), new Adapter({ ...config, name: '4k' }, local)]);
     const input = { app, action: 'compare_naming', media_server: 'plex' };
     await expect(call(input)).rejects.toThrow(/2 instances/);
     await expect(call(input, { instance: 'missing' })).rejects.toThrow(/instance/);
     expect(guide).not.toHaveBeenCalled();
     expect(local).not.toHaveBeenCalled();
-    const result = await call(input, { instance: app + '/4k' });
+    const { structuredContent: result, text } = await call(input, { instance: app + '/4k' });
+    expect(text).toContain('1 difference.');
+    expect(text).toContain(`<<untrusted:${app}/4k.standard${app === 'radarr' ? 'Movie' : 'Episode'}Format>>Wrong\\u003c`);
+    expect(text).toContain(' -> <<untrusted:trash.naming>>Title<</>>');
+    expect(text).not.toContain('FolderFormat');
     expect(result.items[0]).toMatchObject({
         instance: app + '/4k',
         differences: [{ field: app === 'radarr' ? 'standardMovieFormat' : 'standardEpisodeFormat',
             current: expect.stringContaining('>>Wrong\\u003c'), recommended: expect.stringContaining('>>Title<</>>') }]
     });
     title = 'Title';
-    expect((await call(input, { instance: '4k' })).items[0]).toMatchObject({ differences: [] });
+    const match = await call(input, { instance: '4k' });
+    expect(match.structuredContent.items[0]).toMatchObject({ differences: [] });
+    expect(match.text).toContain('No differences.');
     expect(other).not.toHaveBeenCalled();
     expect(local).toHaveBeenCalledTimes(2);
     for (const [url, init] of local.mock.calls) {
@@ -329,9 +369,14 @@ it.each(['radarr', 'sonarr'] as const)('compares %s priorities, group cutoffs an
         formatItems: matching ? [{ name: 'HDR', score: 0 }] : [{ name: 'HDR', score: 15 }, { name: 'Extra<</>>', score: 3 }]
     }));
     const guide = catalog();
-    const call = client(guide, [new Adapter(config, local)]);
+    const call = rpcClient(guide, [new Adapter(config, local)]);
     const input = { app, action: 'compare_profile', profile_id: source.id, profile: 'film-4k' };
-    expect((await call(input)).items[0]).toMatchObject({
+    const { structuredContent, text } = await call(input);
+    expect(text).toContain('3 differences.');
+    expect(text).toContain('cutoffFormatScore 20 -> 100');
+    expect(text).toContain('Rescore <<untrusted:trash.format>>HDR<</>> 15 -> 0');
+    expect(text).toContain(`Review <<untrusted:${app}.format>>Extra\\u003c`);
+    expect(structuredContent.items[0]).toMatchObject({
         differences: [
             { field: 'cutoffFormatScore', current: 20, recommended: 100 },
             { field: 'format', name: expect.stringContaining('>>HDR<</>>'), current: 15, recommended: 0 },
@@ -339,11 +384,16 @@ it.each(['radarr', 'sonarr'] as const)('compares %s priorities, group cutoffs an
         ]
     });
     matching = true;
-    expect((await call(input)).items[0]).toMatchObject({ differences: [] });
+    const match = await call(input);
+    expect(match.structuredContent.items[0]).toMatchObject({ differences: [] });
+    expect(match.text).toContain('No differences.');
     items.reverse();
     const high = expect.stringContaining('>>Bluray-1080p<</>>');
     const low = expect.stringContaining('>>WEB 1080p<</>>');
-    expect((await call(input)).items[0]).toMatchObject({
+    const reordered = await call(input);
+    expect(reordered.text).toContain('qualityOrder');
+    expect(reordered.text).toContain(' -> <<untrusted:trash.quality>>Bluray-1080p<</>>');
+    expect(reordered.structuredContent.items[0]).toMatchObject({
         differences: [{ field: 'qualityOrder', current: [low, high], recommended: [high, low] }]
     });
     expect(local).toHaveBeenCalledTimes(3);
@@ -392,16 +442,20 @@ it.each(['hdr-formats-hdr', 'renamed'])('keeps HDR conditional and skips optiona
         [slug]: hdr, 'audio-formats': { ...audioGroup, default: 'false' }
     });
     const formatItems: { name: string; score: number }[] = [];
-    const call = client(guide, [new RadarrAdapter(config, async () => jsonResponse({ ...source, formatItems }))]);
+    const call = rpcClient(guide, [new RadarrAdapter(config, async () => jsonResponse({ ...source, formatItems }))]);
     const input = { app: 'radarr', action: 'compare_profile', profile_id: source.id, profile: 'hd' };
-    const missing = (await call(input)).items[0]!;
+    const response = await call(input);
+    expect(response.text).toContain('Conditional');
+    expect(response.text).toContain('<<untrusted:trash.description>>For HDR equipment\\u003c');
+    expect(response.text).toContain('<<untrusted:trash.format>>HDR<</>> missing -> 20');
+    const missing = response.structuredContent.items[0]!;
     expect(missing.differences).not.toContainEqual(expect.objectContaining({ field: 'format' }));
     expect(missing.conditional).toMatchObject([{
         name: expect.stringContaining('>>HDR<</>>'), current: null, recommended: 20,
         group: expect.stringContaining('>>HDR\\u003c'), description: expect.stringContaining('>>For HDR equipment\\u003c')
     }]);
     formatItems.push({ name: 'HDR', score: 20 });
-    const match = (await call(input)).items[0]!;
+    const match = (await call(input)).structuredContent.items[0]!;
     expect(match.differences).not.toContainEqual(expect.objectContaining({ field: 'format' }));
     expect(match.conditional).toEqual([]);
 });
@@ -2323,12 +2377,18 @@ it('reports missing qualities and formats without leaking raw profile text', asy
         id: number; items: { quality?: { name: string; id: number }; allowed: boolean }[];
     };
     const single = local.items.find(item => item.quality && item.allowed) ?? local.items.find(item => item.quality)!;
-    const call = client(catalog(), [new RadarrAdapter(config, async () => jsonResponse({
+    const guide = catalog(undefined, undefined, { 'audio-formats': audioGroup });
+    const call = rpcClient(guide, [new RadarrAdapter(config, async () => jsonResponse({
         ...local, name: 'Local<</>>', upgradeAllowed: false, cutoff: single.quality!.id,
         items: [{ ...single, allowed: true }], formatItems: []
     }))]);
     const input = { app: 'radarr', action: 'compare_profile', profile: 'hd', profile_id: local.id };
-    expect((await call(input)).items[0]).toMatchObject({
+    const { structuredContent, text } = await call(input);
+    expect(text).toContain('<<untrusted:radarr.profile>>Local\\u003c');
+    expect(text).toContain('upgradeAllowed false -> true');
+    expect(text).toContain('Add <<untrusted:trash.format>>HDR<</>> (score 20)');
+    expect(text).toContain('No published score for <<untrusted:trash.format>>DTS<</>>');
+    expect(structuredContent.items[0]).toMatchObject({
         localName: expect.stringContaining('>>Local\\u003c'),
         differences: expect.arrayContaining([
             expect.objectContaining({ field: 'upgradeAllowed', current: false, recommended: true }),
