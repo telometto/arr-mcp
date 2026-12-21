@@ -1386,9 +1386,16 @@ GitHub 429 responses mean the request was rate limited. A 403 counts as
 a rate limit only when GitHub reports zero requests remaining, sends
 `Retry-After` or identifies a secondary rate limit in its message.
 
-**Unverified live** (Radarr): Comparing a profile or naming settings with the guides.
+To check naming alone, run `npm run integration -- --naming-only`. It reads
+each configured Radarr and Sonarr instance and the public TRaSH templates
+from GitHub. It checks the standard recommendations without printing local
+templates. A difference is a valid result. This check passed for both apps
+using live naming responses relayed through read-only connections and the
+public guides.
 
-**Unverified live** (Sonarr): Comparing a profile or naming settings with the guides.
+**Unverified live** (Radarr): Comparing a profile with the guides.
+
+**Unverified live** (Sonarr): Comparing a profile with the guides.
 
 ## `get_library`
 

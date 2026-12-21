@@ -1,0 +1,4 @@
+{
+  "standardMovieFormat": "{Movie CleanTitle} {(Release Year)} {edition-{Edition Tags}} {[Custom Formats]}{[Quality Full]}{[MediaInfo 3D]}{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[Mediainfo VideoCodec]}{-Release Group}",
+  "movieFolderFormat": "{Movie CleanTitle} {(Release Year)}"
+}
