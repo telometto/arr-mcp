@@ -716,12 +716,12 @@ export class TrashGuides {
         }));
     }
 
-    async profiles(app: GuideApp, query = '') {
+    async profiles(app: GuideApp, query = '', includeHidden = false) {
         const list = async () => (await this.#collection(app, 'quality-profiles', profile)).list();
         const { rows } = await list().catch(retryChanged) ?? await list();
         const search = query.trim().toLowerCase();
         return rows.filter(({ file, data }) =>
-            data.visible !== 'private' && [file.slug, data.name, data.trash_description, data.trash_id]
+            (includeHidden || data.visible !== 'private') && [file.slug, data.name, data.trash_description, data.trash_id]
                 .some(value => value?.toLowerCase().includes(search))
         ).map(({ data }) => summary(data));
     }

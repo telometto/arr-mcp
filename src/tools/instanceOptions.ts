@@ -128,7 +128,7 @@ export function registerGetInstanceOptions(server: McpServer, adapters: readonly
             title: 'Instance options',
             annotations: READ_ONLY,
             description:
-                'List local profile ids, root folders and tags, or pass `trash` for TRaSH Guides on GitHub. Field reference: arr://docs/get_instance_options.',
+                'Profile ids, root folders, tags or TRaSH Guides from GitHub. Field reference: arr://docs/get_instance_options.',
             inputSchema: GetInstanceOptionsInput,
             outputSchema: GetInstanceOptionsOutput
         },
