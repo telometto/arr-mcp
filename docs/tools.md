@@ -1275,19 +1275,80 @@ and the rules inside a format are outside this comparison.
 Nothing is applied. If Profilarr manages the profile, review changes there.
 Use `get_profile_issues` for local score checks and Profilarr drift.
 
-The first request can take longer while arr-mcp reads the public GitHub
-catalog. Profile details and comparisons need the custom format catalog
-for scores. Complete catalogs are shared in memory for an hour. If a profile
-references a missing format, arr-mcp refreshes the older catalog once.
-If the reads overlapped, it refreshes both catalogs together. If the
-format is still missing, the tool reports an upstream error.
+For fewer GitHub requests, pass a profile filename without `.json`,
+such as `remux-web-1080p`. Both `profile` and `compare_profile` prefer
+a matching guide id, then an exact filename, then a unique filename
+match ignoring case, then a display name. If filenames differ only in
+case, match the case exactly or use the id returned by `profiles`.
+An id, a filename that looks like an id (32 hexadecimal digits), a
+display name or a duplicate check can require reading all profiles.
+
+For scores, arr-mcp reuses files it has already matched by id. For other
+formats, it tries filenames based on the format names and checks the ids.
+It searches the remaining files only if needed. Once it finds every required
+id, it drops queued downloads unless another caller needs them.
+
+Each listing and its files can be reused for up to one hour from the
+listing request. Reading a file later doesn't extend that window.
+When a profile or format listing expires or a failed read drops it,
+arr-mcp also drops the paired listing for that app. The next lookup
+loads each directory as needed, even if all format ids still match.
+
+Before scoring a profile with a new pair of listings, arr-mcp checks
+the older listing against GitHub once, even on a cold cache. If the
+listing requests overlapped, it checks both. Concurrent lookups share
+these checks. If a filename or Git blob id changed, the lookup retries
+with two fresh listings and checks the new pair too.
+
+Before using a profile or custom format, arr-mcp checks its bytes against
+the Git blob id in the directory listing. If a file changed, a list action
+retries once with a fresh listing. A profile lookup uses its one retry to
+refresh both listings. A profile can switch score sets even when it uses
+the same format ids. A second mismatch returns an upstream error.
+
+If a format id is missing, the same one-retry limit applies. The retry
+refreshes both listings and their files, even when only one download
+failed. This keeps an earlier score from carrying over to a new profile.
+
+A full profile list checks every profile id for duplicates. A filename
+lookup can succeed before arr-mcp has read another file with the same
+id. Once it sees both files, it reports invalid guide data and rechecks
+the disputed files on later lookups for that id.
+
+If a profile lookup discovers a duplicate format id while fetching scores,
+it uses its one retry to refresh both listings and check the disputed
+files unless it has already reached the failure limit below. It also
+checks for conflicts found by other callers before returning scores. If the
+retry still finds a duplicate, the lookup fails with an invalid guide data
+error.
+
+A full list or a recheck of a known duplicate fails without a retry if
+the id is still duplicated. Even if a list times out or another download
+fails, arr-mcp remembers the duplicates it saw. Later lookups normally
+recheck only disputes that affect the requested profile. They check the
+original filenames and any copies of the disputed Git blobs under new
+names. If a disputed filename disappears, arr-mcp reads the whole
+directory to check for a rename. It also requires a successful full read
+if the dispute history exceeds 500 entries, counting the larger of the
+filename and blob counts for each id. Concurrent lookups share downloads.
 
 An unknown profile or size type means the catalog loaded successfully.
 If GitHub returns 404 for a required file, the tool reports an upstream
-error. An isolated 404 or server error doesn't block a profile whose
-scores can all be resolved. After three failed format downloads in a
-catalog read, the tool stops starting files and skips any further retry.
-It never caches or lists an incomplete catalog.
+error. A failed format download can be skipped once all required ids
+are found, unless the file is needed to resolve a duplicate. After six
+failed format downloads across both attempts, the lookup schedules no
+more files. If a required id is still missing or a duplicate still needs
+checking when active downloads finish, it reports the first failure.
+Even if all required ids arrived, the next lookup must check the unresolved
+duplicate.
+
+Access refusals, rate limits and the overall time limit still stop the
+search. A 403 stops new downloads for affected callers as soon as the
+headers arrive. Those callers wait for the tool to classify the refusal.
+A file change during that wait cannot trigger a retry.
+Each search has its own 45-second limit for reading files in a directory.
+A download can continue for another caller that still needs it. List
+actions require a complete catalog with unique ids.
 
 GitHub 429 responses mean the request was rate limited. A 403 counts as
 a rate limit only when GitHub reports zero requests remaining, sends
