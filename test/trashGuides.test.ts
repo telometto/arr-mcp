@@ -5,7 +5,7 @@ import { RadarrAdapter } from '../src/services/radarr.ts';
 import { SonarrAdapter } from '../src/services/sonarr.ts';
 import type { components as Radarr } from '../src/services/generated/radarr.ts';
 import type { components as Sonarr } from '../src/services/generated/sonarr.ts';
-import { onTestFinished, describe, expect, it, vi } from 'vitest';
+import { beforeEach, onTestFinished, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.ts';
 import { ConfigSchema } from '../src/config/schema.ts';
 import { WriteAudit } from '../src/core/audit.ts';
@@ -18,6 +18,11 @@ import { jsonResponse, serving } from './helpers/serve.ts';
 
 const token = 'a'.repeat(64);
 const raw = 'https://raw.githubusercontent.com/TRaSH-Guides/Guides/master/docs/json';
+
+beforeEach(() => {
+    vi.stubEnv('ARR_MCP_TRASH_GUIDES', undefined);
+    return () => { vi.unstubAllEnvs(); };
+});
 
 function client(...args: Parameters<typeof rpcClient>) {
     const call = rpcClient(...args);
@@ -438,7 +443,8 @@ it.each(['radarr', 'sonarr'] as const)('compares %s priorities, group cutoffs an
         differences: [{ field: 'qualityOrder', current: [low, high], recommended: [high, low] }]
     });
     expect(local).toHaveBeenCalledTimes(3);
-    expect(guide).toHaveBeenCalledTimes(7);
+    // The first comparison checks both base directories against the group listing.
+    expect(guide).toHaveBeenCalledTimes(9);
     for (const [url, init] of local.mock.calls) {
         expect(String(url)).toBe(config.url + '/api/v3/qualityprofile/' + source.id);
         expect(init?.method).toBe('GET');
@@ -501,6 +507,23 @@ it.each(['hdr-formats-hdr', 'renamed'])('keeps HDR conditional and skips optiona
     expect(match.conditional).toEqual([]);
 });
 
+it.each([
+    ['sonarr', '7e1724c5da59e7474803ad25be98f6a3', true],
+    ['radarr', 'feee39414cb4052dbc55d8752f87e211', true],
+    ['radarr', audioGroup.trash_id, false]
+] as const)('classifies required members by %s group id %s after a rename', async (app, id, conditional) => {
+    const source = recordedProfile(app);
+    const Adapter = app === 'radarr' ? RadarrAdapter : SonarrAdapter;
+    const guide = catalog(null, undefined, { renamed: { ...audioGroup, trash_id: id } });
+    const call = client(guide, [new Adapter(config, async () => jsonResponse({ ...source, formatItems: [] }))]);
+    const result = await call({ app, action: 'compare_profile', profile_id: source.id, profile: 'hd' });
+    const member = expect.objectContaining({ name: expect.stringContaining('>>DTS<</>>') });
+    const item = result.items[0]!;
+    expect(item.conditional).toEqual(conditional ? [member] : []);
+    if (conditional) expect(item.differences).not.toContainEqual(member);
+    else expect(item.differences).toContainEqual(member);
+});
+
 it('keeps a suggested Sonarr default separate from required score changes', async () => {
     const source = recordedProfile('sonarr');
     const guide = catalog(undefined, undefined, {
@@ -526,12 +549,87 @@ function gate() {
 }
 
 describe('guide request isolation', () => {
+    it.each(['during group download', 'after detail', 'after formats'])('keeps one revision when guides change %s', async mode => {
+        const audio = { ...audioFormat, trash_scores: { default: 42 } };
+        const first = catalog(undefined, undefined, { 'streaming-services-audio': { ...audioGroup, default: 'false' } }, audio);
+        const second = catalog(null, undefined, { 'streaming-services-audio': audioGroup }, audio);
+        let revision = first;
+        const guide = vi.fn<typeof fetch>(async input => {
+            if (mode === 'during group download' && String(input).endsWith('/cf-groups/streaming-services-audio.json')) revision = second;
+            return revision(input);
+        });
+        const calls = profileLookups(guide);
+        if (mode === 'after detail') await calls.detail('hd');
+        if (mode === 'after formats') await calls.formats();
+        if (mode !== 'during group download') revision = second;
+        const result = await calls.compare('hd');
+        const differences = result.items[0]!.differences as { field: string; action?: string }[];
+        expect(differences.filter(d => d.field === 'format' && d.action !== 'review')).toMatchObject([
+            { name: expect.stringContaining('>>DTS<</>>'), recommended: 42 }
+        ]);
+        expect(calls.local).toHaveBeenCalledTimes(1);
+        guide.mockClear();
+        expect(await calls.compare('hd')).toEqual(result);
+        expect(guide).not.toHaveBeenCalled();
+    });
+
+    it('checks cached scores when only formats change before the first comparison', async () => {
+        const serve = catalog();
+        const revised = { ...hdrFormat, trash_scores: { default: 42 } };
+        let changed = false;
+        const calls = profileLookups(async input => {
+            const path = new URL(String(input)).pathname;
+            if (changed && path.endsWith('/cf')) return jsonResponse(files(['hdr', revised], 'audio'));
+            if (changed && path.endsWith('/hdr.json')) return jsonResponse(revised);
+            return serve(input);
+        });
+        expect((await calls.detail('hd')).items[0]).toMatchObject({ customFormats: [{ score: 20 }] });
+        changed = true;
+        expect((await calls.compare('hd')).items[0]?.differences).toContainEqual(
+            expect.objectContaining({ field: 'format', recommended: 42 })
+        );
+    });
+
+    it('stops after a second group mismatch and refreshes the whole comparison on the next call', async () => {
+        const listed = catalog();
+        const changed = catalog(undefined, undefined, { 'audio-formats': audioGroup });
+        let changes = 0;
+        const calls = profileLookups(async input => {
+            if (String(input).endsWith('/cf-groups/audio-formats.json') && ++changes <= 2) return changed(input);
+            return listed(input);
+        });
+        await expect(calls.compare('hd')).rejects.toThrow(/group changed/i);
+        expect(changes).toBe(2);
+        expect(calls.local).toHaveBeenCalledTimes(1);
+        await calls.compare('hd');
+        expect(listed.mock.calls.filter(([url]) => String(url).endsWith('/hd.json'))).toHaveLength(3);
+    });
+
+    it('reloads incomplete comparison groups while accepting minimal streaming data', async () => {
+        const slug = 'streaming-services-general';
+        const minimal = { trash_id: audioGroup.trash_id, custom_formats: [{ trash_id: audioFormat.trash_id }] };
+        let serve = catalog(null, undefined, { [slug]: minimal });
+        const calls = profileLookups(input => serve(input));
+        expect((await calls.formats()).items).toContainEqual(expect.objectContaining({
+            id: audioFormat.trash_id, categories: expect.arrayContaining(['streaming'])
+        }));
+        await expect(calls.compare('hd')).rejects.toThrow(/invalid guide data/i);
+        serve = catalog(null, undefined, { [slug]: audioGroup });
+        expect((await calls.compare('hd')).items[0]?.unscored).toContainEqual(expect.stringContaining('>>DTS<</>>'));
+    });
+
     it.each([true, false])('refreshes missing group scores within the comparison retry (available: %s)', async available => {
         const serve = catalog(undefined, undefined, { 'audio-formats': audioGroup });
         let listings = 0;
+        let listingsAtFirstGroup: number | undefined;
         const calls = profileLookups(async input => {
             const path = new URL(String(input)).pathname;
-            if (path.endsWith('/cf') && (++listings === 1 || !available)) return jsonResponse(files('hdr'));
+            if (path.endsWith('/audio-formats.json')) listingsAtFirstGroup ??= listings;
+            if (path.endsWith('/cf')) {
+                listings++;
+                // Keep the directory stable until the group reveals the missing DTS entry.
+                if (listingsAtFirstGroup === undefined || !available) return jsonResponse(files('hdr'));
+            }
             return serve(input);
         });
         await calls.detail('hd');
@@ -539,7 +637,9 @@ describe('guide request isolation', () => {
         if (available) {
             expect((await comparison).items[0]?.unscored).toContainEqual(expect.stringContaining('>>DTS<</>>'));
         } else await expect(comparison).rejects.toThrow(/missing custom format/i);
-        expect(listings).toBe(2);
+        // Each attempt checks its format directory against the group listing.
+        expect(listingsAtFirstGroup).toBe(2);
+        expect(listings).toBe(4);
         expect(calls.local).toHaveBeenCalledTimes(1);
     });
 
@@ -570,45 +670,54 @@ describe('guide request isolation', () => {
     });
 
     describe.each(['detail', 'compare'] as const)('%s during a profile recheck', action => {
-        it.each(['corrected', 'still duplicated', 'new evidence'])('checks the same dispute after a concurrent 503 (%s)', async mode => {
+        it.each([
+            'corrected', 'confirmed by another list', 'still duplicated', 'new evidence', 'new evidence later cleared'
+        ])('checks the same dispute after a concurrent 503 (%s)', async mode => {
             const duplicate = catalog(null, '2'.repeat(32));
             const unique = catalog(null);
+            const other = catalog(null, '3'.repeat(32)).hd;
             const started = gate();
             const finish = gate();
-            let listing = 0;
+            let phase: 'initial' | 'recheck' | 'alias' | 'confirmed' = 'initial';
             const calls = profileLookups(async input => {
                 const path = new URL(String(input)).pathname;
+                const revision = phase === 'initial' || mode === 'still duplicated' ? duplicate : unique;
                 if (path.endsWith('/quality-profiles')) {
-                    listing++;
-                    if (listing >= 3) return profileListing({ 'film-4k': duplicate.uhd, alias: duplicate.hd });
-                    const hd = listing === 2 && mode !== 'still duplicated' ? unique.hd : duplicate.hd;
-                    return profileListing({ hd, 'film-4k': duplicate.uhd, other: { ...hd, trash_id: '3'.repeat(32) } });
+                    if (phase === 'alias') return profileListing({ 'film-4k': duplicate.uhd, alias: duplicate.hd });
+                    return profileListing({ hd: revision.hd, 'film-4k': revision.uhd, other });
                 }
                 if (path.endsWith('/other.json')) {
-                    if (listing === 2) return new Response(null, { status: 503 });
-                    return catalog(null, '3'.repeat(32))(raw + '/radarr/quality-profiles/hd.json');
+                    return phase === 'recheck' ? new Response(null, { status: 503 }) : jsonResponse(other);
                 }
-                if (path.endsWith('/alias.json')) return duplicate(raw + '/radarr/quality-profiles/hd.json');
-                if (listing === 2 && path.endsWith('/hd.json')) {
+                if (path.endsWith('/alias.json')) return jsonResponse(duplicate.hd);
+                if (phase === 'recheck' && path.endsWith('/hd.json')) {
                     started.release();
                     await finish.wait;
-                    if (mode !== 'still duplicated') return unique(input);
                 }
-                return duplicate(input);
+                return revision(input);
             });
             await expect(calls.list()).rejects.toThrow(/invalid guide data/i);
+            phase = 'recheck';
             const pending = calls[action]('film-4k');
             await started.wait;
             try {
                 await expect(calls.detail('other')).rejects.toThrow(/HTTP 503/);
-                if (mode === 'new evidence') await expect(calls.list()).rejects.toThrow(/invalid guide data/i);
+                phase = 'alias';
+                if (mode === 'new evidence' || mode === 'new evidence later cleared') {
+                    await expect(calls.list()).rejects.toThrow(/invalid guide data/i);
+                }
+                if (mode === 'confirmed by another list' || mode === 'new evidence later cleared') {
+                    phase = 'confirmed';
+                    expect((await calls.list()).items).toHaveLength(3);
+                }
             } finally {
                 finish.release();
             }
-            if (mode === 'corrected') await expect(pending).resolves.toMatchObject({ items: [{ id: '2'.repeat(32) }] });
-            else await expect(pending).rejects.toThrow(/invalid guide data/i);
+            if (mode === 'corrected' || mode === 'confirmed by another list') {
+                await expect(pending).resolves.toMatchObject({ items: [{ id: unique.uhd.trash_id }] });
+            } else await expect(pending).rejects.toThrow(/invalid guide data/i);
             // The expired listing cannot clear the evidence for later readers.
-            await expect(calls.detail('film-4k')).rejects.toThrow(/invalid guide data/i);
+            if (phase === 'alias') await expect(calls.detail('film-4k')).rejects.toThrow(/invalid guide data/i);
             expect(calls.local).toHaveBeenCalledTimes(action === 'compare' ? 1 : 0);
         });
     });
@@ -761,6 +870,29 @@ describe('guide request isolation', () => {
         expect((await calls[action](id)).items[0]).toMatchObject({ id: alpha.trash_id });
     });
 
+    it.each(['detail', 'compare'] as const)('resolves %s display names independently of listing order', async action => {
+        const serve = catalog(null);
+        const first = { ...serve.hd, name: 'Deluxe' };
+        for (const name of ['DELUXE', 'Deluxe']) {
+            const second = { ...serve.uhd, name, visible: 'private' };
+            for (const entries of [{ first, second }, { second, first }]) {
+                const calls = profileLookups(async input => {
+                    const path = new URL(String(input)).pathname;
+                    if (path.endsWith('/quality-profiles')) return profileListing(entries);
+                    if (path.endsWith('/first.json')) return jsonResponse(first);
+                    if (path.endsWith('/second.json')) return jsonResponse(second);
+                    return serve(input);
+                });
+                if (name === 'DELUXE') {
+                    expect((await calls[action](name)).items[0]?.id).toBe(second.trash_id);
+                    expect((await calls[action]('Deluxe')).items[0]?.id).toBe(first.trash_id);
+                } else await expect(calls[action](name)).rejects.toThrow(/ambiguous.*id/i);
+                await expect(calls[action]('deluxe')).rejects.toThrow(/ambiguous.*id/i);
+                expect((await calls[action](second.trash_id)).items[0]?.id).toBe(second.trash_id);
+            }
+        }
+    });
+
     it.each([true, false])('matches profile filenames by exact case before folding (uppercase first: %s)', async upperFirst => {
         const serve = catalog(null);
         const call = client(async input => {
@@ -862,6 +994,93 @@ describe('guide request isolation', () => {
         await guides.profile('radarr', 'hd');
         expect(listings).toBe(5);
         expect(otherReads).toBe(3);
+    });
+
+    it.each([false, true])('compares evidence across concurrent full profile rechecks (new duplicate: %s)', async newDuplicate => {
+        const unique = catalog(null);
+        const duplicate = catalog(null, unique.uhd.trash_id);
+        const aliases = Object.fromEntries(Array.from({ length: 500 }, (_, i) => ['alias-' + i, unique.hd]));
+        const started = gate();
+        const finish = gate();
+        let phase: 'aliases' | 'duplicate' | 'recheck' | 'new' | 'confirmed' = 'aliases';
+        const guides = new TrashGuides(async input => {
+            const path = new URL(String(input)).pathname;
+            if (phase === 'aliases') {
+                return path.endsWith('/quality-profiles') ? profileListing(aliases) : jsonResponse(unique.hd);
+            }
+            if (phase === 'duplicate') return duplicate(input);
+            if (phase === 'new') {
+                if (path.endsWith('/quality-profiles')) return profileListing({ 'film-4k': duplicate.uhd, extra: duplicate.hd });
+                if (path.endsWith('/extra.json')) return jsonResponse(duplicate.hd);
+            }
+            if (path.endsWith('/cf')) return new Response(null, { status: 503 });
+            if (phase === 'recheck' && path.endsWith('/hd.json')) {
+                started.release();
+                await finish.wait;
+            }
+            return unique(input);
+        });
+
+        // Two disputed ids together exceed the filename limit and force a full check.
+        await expect(guides.profiles('radarr')).rejects.toThrow(/invalid guide data/i);
+        phase = 'duplicate';
+        await expect(guides.profiles('radarr')).rejects.toThrow(/invalid guide data/i);
+        phase = 'recheck';
+        const pending = guides.profile('radarr', 'film-4k');
+        await started.wait;
+        try {
+            await expect(guides.formats('radarr')).rejects.toThrow(/HTTP 503/);
+            if (newDuplicate) {
+                phase = 'new';
+                await expect(guides.profiles('radarr')).rejects.toThrow(/invalid guide data/i);
+            }
+            phase = 'confirmed';
+            expect(await guides.profiles('radarr')).toHaveLength(2);
+        } finally {
+            finish.release();
+        }
+        if (newDuplicate) await expect(pending).rejects.toThrow(/invalid guide data/i);
+        else await expect(pending).resolves.toMatchObject({ id: unique.uhd.trash_id });
+    });
+
+    it('rejects a retired lookup once settlements for more than 500 ids have displaced its history', async () => {
+        const unique = catalog(null);
+        const started = gate();
+        const finish = gate();
+        let now = 0;
+        let duplicates: Record<string, typeof unique.hd> | undefined;
+        const guides = new TrashGuides(async input => {
+            const path = new URL(String(input)).pathname;
+            if (duplicates) {
+                if (path.endsWith('/quality-profiles')) return profileListing(duplicates);
+                return jsonResponse(duplicates[path.split('/').at(-1)!.slice(0, -5)]);
+            }
+            if (!now && path.endsWith('/hd.json')) {
+                started.release();
+                await finish.wait;
+            }
+            return unique(input);
+        }, () => now);
+
+        const pending = guides.profile('radarr', 'hd');
+        await started.wait;
+        try {
+            // Settle each batch before adding more disputes so pending filenames never overflow.
+            for (const offset of [0, 250, 500]) {
+                now += 3_600_001;
+                duplicates = {};
+                for (let i = offset; i < Math.min(offset + 250, 501); i++) {
+                    const row = { ...unique.hd, trash_id: i.toString(16).padStart(32, '0') };
+                    duplicates['a' + i] = duplicates['b' + i] = row;
+                }
+                await expect(guides.profiles('radarr')).rejects.toThrow(/invalid guide data/i);
+                duplicates = undefined;
+                expect(await guides.profiles('radarr')).toHaveLength(2);
+            }
+        } finally {
+            finish.release();
+        }
+        await expect(pending).rejects.toThrow(/invalid guide data/i);
     });
 
     it.each(['full list', 'both files', 'duplicate persists'])('checks late evidence from an expired profile listing (%s)', async mode => {
@@ -1064,7 +1283,8 @@ describe('guide request isolation', () => {
         expect(local).toHaveBeenCalledTimes(1);
         for (const path of ['quality-profiles?ref=master', 'cf?ref=master', 'film-4k.json', 'audio.json']) {
             const reads = guide.mock.calls.filter(([url]) => String(url).endsWith('/' + path));
-            expect(reads).toHaveLength(path === 'audio.json' || path === 'quality-profiles?ref=master' ? 2 : 1);
+            const checks = path === 'quality-profiles?ref=master' ? 2 : path === 'cf?ref=master' ? 1 : 0;
+            expect(reads).toHaveLength((path === 'audio.json' ? 2 : 1) + checks);
         }
     });
 
@@ -1500,7 +1720,8 @@ describe('guide request isolation', () => {
             for (const path of ['/quality-profiles', '/cf']) {
                 const reads = guide.mock.calls.filter(([url]) => new URL(String(url)).pathname.endsWith(path));
                 const older = warmFilm ? '/cf' : '/quality-profiles';
-                expect(reads).toHaveLength(path === older ? 2 : 1);
+                const groupCheck = action === 'compare' && mode !== 'a format list retry' ? 1 : 0;
+                expect(reads).toHaveLength((path === older ? 2 : 1) + groupCheck);
             }
             guide.mockClear();
             expect(await calls[action]('film')).toEqual(result);
@@ -1532,7 +1753,8 @@ describe('guide request isolation', () => {
         expect(local).toHaveBeenCalledTimes(1);
         for (const path of ['quality-profiles?ref=master', 'cf?ref=master', 'film-4k.json', 'hdr.json']) {
             const reads = guide.mock.calls.filter(([url]) => String(url).endsWith('/' + path));
-            expect(reads).toHaveLength(path === 'quality-profiles?ref=master' ? 4 : 2);
+            const groupCheck = path.endsWith('?ref=master') ? 1 : 0;
+            expect(reads).toHaveLength((path === 'quality-profiles?ref=master' ? 4 : 2) + groupCheck);
         }
         guide.mockClear();
         expect(await detail('film-4k')).toEqual(result);
@@ -1579,7 +1801,7 @@ describe('guide request isolation', () => {
             ]));
             expect(calls.local).toHaveBeenCalledTimes(1);
         }
-        expect(guide.mock.calls.filter(([url]) => String(url).endsWith('/cf?ref=master'))).toHaveLength(2);
+        expect(guide.mock.calls.filter(([url]) => String(url).endsWith('/cf?ref=master'))).toHaveLength(action === 'compare' ? 3 : 2);
         guide.mockClear();
         expect(await read()).toEqual(result);
         expect(guide).not.toHaveBeenCalled();
@@ -1696,7 +1918,7 @@ describe('guide request isolation', () => {
             const downloads: string[] = [];
             const calls = profileLookups(async input => {
                 const path = new URL(String(input)).pathname;
-                if (path.endsWith('/cf')) return jsonResponse(++listings === 1
+                if (path.endsWith('/cf')) return jsonResponse(++listings === 1 || order === 'unique id'
                     ? files('x0', 'x1', 'x2', 'x3', 'x4', 'x5', 'hdr', ['alias', order === 'unique id' ? audioFormat : hdrFormat])
                     : files('hdr', ['renamed', hdrFormat]));
                 if (path.endsWith('/quality-profiles')) return pairedListing(serve, hd);
@@ -1720,7 +1942,7 @@ describe('guide request isolation', () => {
             last.release();
             if (order === 'unique id') await expect(pending).resolves.toMatchObject({ items: [{ id: '1'.repeat(32) }] });
             else await expect(pending).rejects.toThrow(/HTTP 503/);
-            expect(listings).toBe(1);
+            expect(listings).toBe(order === 'unique id' && action === 'compare' ? 2 : 1);
             expect(downloads).toHaveLength(8);
             expect(calls.local).toHaveBeenCalledTimes(action === 'compare' ? 1 : 0);
             if (order !== 'unique id') {
@@ -1750,7 +1972,7 @@ describe('guide request isolation', () => {
             if (change !== 'deleted') await expect(lookup).rejects.toThrow(/invalid guide data/i);
             else if (action === 'detail') expect((await lookup).items[0]).toMatchObject({ customFormats: [{ score: 20 }] });
             else expect((await lookup).items[0]?.differences).toContainEqual(expect.objectContaining({ field: 'format', recommended: 20 }));
-            expect(listings).toBe(2);
+            expect(listings).toBe(change === 'deleted' && action === 'compare' ? 3 : 2);
             expect(calls.local).toHaveBeenCalledTimes(action === 'compare' ? 1 : 0);
         });
 
@@ -1870,7 +2092,7 @@ describe('guide request isolation', () => {
         expect(result.items[0]).toMatchObject({ customFormats: [{ id: fresh, score: 42 }] });
         expect(comparison.items[0]?.differences).toContainEqual(expect.objectContaining({ field: 'format', recommended: 42 }));
         expect(local).toHaveBeenCalledTimes(1);
-        expect(guide.mock.calls.filter(([url]) => String(url).endsWith('/cf?ref=master'))).toHaveLength(2);
+        expect(guide.mock.calls.filter(([url]) => String(url).endsWith('/cf?ref=master'))).toHaveLength(3);
         expect(await detail('film-4k')).toEqual(result);
     });
 
@@ -1907,9 +2129,47 @@ describe('guide request isolation', () => {
         expect(result.items[0]).toMatchObject({ customFormats: [{ id: 'b'.repeat(32), score: 42 }] });
         expect(comparison.items[0]?.differences).toContainEqual(expect.objectContaining({ field: 'format', recommended: 42 }));
         expect(local).toHaveBeenCalledTimes(1);
-        expect(listings).toBe(2);
+        expect(listings).toBe(3);
         expect(guide.mock.calls.filter(([url]) => String(url).endsWith('/audio.json'))).toHaveLength(1);
         expect(guide.mock.calls.filter(([url]) => String(url).endsWith('/moved.json'))).toHaveLength(1);
+    });
+
+    it.each([false, true])('retries a retired reader after another list finds a duplicate (cleared: %s)', async cleared => {
+        const extra = { trash_id: 'c'.repeat(32), name: 'Extra' };
+        const serve = catalog({ HDR: hdrFormat.trash_id, Extra: extra.trash_id });
+        const started = gate();
+        const resume = gate();
+        let corrected = false;
+        let waiting = false;
+        const guides = new TrashGuides(async input => {
+            const path = new URL(String(input)).pathname;
+            const hdr = corrected ? audioFormat : hdrFormat;
+            if (path.endsWith('/film-4k.json')) return new Response(null, { status: 503 });
+            if (path.endsWith('/cf')) return jsonResponse(files(['hdr', hdr], ['alias', aliasFormat], ['extra', extra]));
+            if (path.endsWith('/hdr.json')) return jsonResponse(hdr);
+            if (path.endsWith('/alias.json')) return jsonResponse(aliasFormat);
+            if (path.endsWith('/extra.json')) {
+                if (!corrected && !waiting) {
+                    waiting = true;
+                    started.release();
+                    await resume.wait;
+                }
+                return jsonResponse(extra);
+            }
+            return serve(input);
+        });
+        const pending = guides.profile('radarr', 'hd');
+        await started.wait;
+        try {
+            await tick(); // HDR has arrived, but the lookup still needs Extra.
+            await expect(guides.profile('radarr', 'film-4k')).rejects.toThrow(/503/);
+            await expect(guides.formats('radarr')).rejects.toThrow(/invalid guide data/i);
+            corrected = true;
+            if (cleared) await guides.formats('radarr');
+        } finally {
+            resume.release();
+        }
+        await expect(pending).resolves.toMatchObject({ customFormats: [{ score: 99 }, { score: null }] });
     });
 
     it.each([true, false])('revisits a score disputed while another format loads (duplicate persists: %s)', async persists => {
@@ -2160,7 +2420,7 @@ describe('guide request isolation', () => {
         expect(await detail('film-4k')).toEqual(result);
         for (const folder of ['quality-profiles', 'cf']) {
             const reads = guide.mock.calls.filter(([url]) => String(url).endsWith('/' + folder + '?ref=master'));
-            expect(reads).toHaveLength(folder === 'quality-profiles' ? 2 : 1);
+            expect(reads).toHaveLength(folder === 'quality-profiles' ? 3 : 2);
         }
     });
 
@@ -2195,10 +2455,10 @@ describe('guide request isolation', () => {
         expect(detail.items[0]).toMatchObject({ customFormats: [{ id: fresh, score: 42 }] });
         expect(comparison.items[0]?.differences).toContainEqual(expect.objectContaining({ field: 'format', recommended: 42 }));
         expect(local).toHaveBeenCalledTimes(1);
-        // The first audio read, then one shared refresh, plus the group listing and file.
-        expect(guide).toHaveBeenCalledTimes(9);
+        // The first audio read, then one shared refresh, plus the group listing, its two directory checks and the file.
+        expect(guide).toHaveBeenCalledTimes(11);
         expect(await call({ ...query, action: 'profile' })).toEqual(detail);
-        expect(guide).toHaveBeenCalledTimes(9);
+        expect(guide).toHaveBeenCalledTimes(11);
     });
 
     it('refreshes an older profile during comparison without repeating the local read', async () => {
@@ -2213,8 +2473,8 @@ describe('guide request isolation', () => {
         const result = await call({ app, action: 'compare_profile', profile: 'hd', profile_id: record.id });
         expect(result.items[0]).toMatchObject({ profileId: record.id });
         expect(local).toHaveBeenCalledTimes(1);
-        // Check the cached profiles against the new format listing, then retry both and load groups.
-        expect(guide).toHaveBeenCalledTimes(9);
+        // Check the cached profiles against the new format listing, then retry and check both against groups.
+        expect(guide).toHaveBeenCalledTimes(11);
     });
 
     it('reports a broken profile reference after one shared refresh', async () => {
@@ -2232,7 +2492,6 @@ describe('guide request isolation', () => {
 
     it.each(['false', '', 'typo'])('blocks only guide calls over HTTP with ARR_MCP_TRASH_GUIDES="%s"', async setting => {
         vi.stubEnv('ARR_MCP_TRASH_GUIDES', setting);
-        onTestFinished(() => { vi.unstubAllEnvs(); });
         const guide = catalog();
         const call = client(guide);
         await expect(call({ app: 'radarr', action: 'profiles' })).rejects.toThrow(/TRaSH Guides.*disabled/i);
@@ -2242,7 +2501,6 @@ describe('guide request isolation', () => {
 
     it('refuses comparisons before reading the local instance or GitHub', async () => {
         vi.stubEnv('ARR_MCP_TRASH_GUIDES', 'false');
-        onTestFinished(() => { vi.unstubAllEnvs(); });
         const guide = catalog();
         const local = vi.fn<typeof fetch>();
         const call = client(guide, [new RadarrAdapter(config, local)]);
@@ -2379,6 +2637,14 @@ describe('guide request isolation', () => {
         const input = { app: 'radarr', action: 'naming' };
         await expect(call(input)).rejects.toThrow(/invalid guide/i);
         expect((await call(input)).items).toHaveLength(1);
+    });
+
+    it.each(['detail', 'compare'] as const)('rejects a blank %s key before reading either source', async action => {
+        const guide = catalog();
+        const calls = profileLookups(guide);
+        await expect(calls[action]('   ')).rejects.toThrow(/profile/i);
+        expect(calls.local).not.toHaveBeenCalled();
+        expect(guide).not.toHaveBeenCalled();
     });
 
     it('lists valid arguments for the selected action before reading either source', async () => {

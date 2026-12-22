@@ -1306,8 +1306,10 @@ Use `get_profile_issues` for local score checks and Profilarr drift.
 For fewer GitHub requests, pass a profile filename without `.json`,
 such as `remux-web-1080p`. Both `profile` and `compare_profile` prefer
 a matching guide id, then an exact filename, then a unique filename
-match ignoring case, then a display name. If filenames differ only in
-case, match the case exactly or use the id returned by `profiles`.
+match ignoring case, then a display name. Display names also prefer an
+exact match, then a unique match ignoring case. If several profiles match,
+use the id returned by `profiles`. Set `include_hidden` when searching
+for a hidden profile.
 An id, a filename that looks like an id (32 hexadecimal digits), a
 display name or a duplicate check can require reading all profiles.
 
@@ -1326,17 +1328,21 @@ When a profile or format listing expires or a failed read drops it,
 arr-mcp also drops the paired listing and its cached groups. The next lookup
 loads each directory as needed, even if all format ids still match.
 
-Before scoring a profile with a new pair of listings, arr-mcp checks
-the older listing against GitHub once, even on a cold cache. If the
-listing requests overlapped, it checks both. Concurrent lookups share
-these checks. If a filename or Git blob id changed, the lookup retries
-with two fresh listings and checks the new pair too.
+Before scoring a profile, arr-mcp checks the older of the profile and
+format listings against GitHub, even on a cold cache. A comparison also
+checks the listings it combines with the group directory. For example,
+the first comparison after a detail lookup checks the cached profile and
+format listings against the new group listing. Overlapping requests need
+both listings checked. Concurrent lookups share checks and reuse them
+until a listing changes or expires.
 
 Before using a profile, format or group, arr-mcp checks its bytes against
 the Git blob id in the directory listing. If a file changed, a list action
 retries once with a fresh listing. A profile lookup uses its one retry to
-refresh both listings. A profile can switch score sets even when it uses
-the same format ids. A second mismatch returns an upstream error.
+refresh the profile, format and any group listings it needs. The same
+limit applies if a directory check finds a changed filename or Git blob id.
+A profile can switch score sets even when it uses the same format ids.
+A second mismatch returns an upstream error.
 
 If a profile or group references a missing format id, the same one-retry limit applies. The retry
 refreshes both listings and their files, even when only one download
